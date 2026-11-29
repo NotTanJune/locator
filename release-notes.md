@@ -1,3 +1,15 @@
+# lctr v0.5.9
+
+Adds a `sessions` search mode for searching your local coding agent session history by what you asked the agent, with instant text/fuzzy search and optional on-device semantic search via EmbeddingGemma 2.
+
+## Coding agent session search
+
+- Indexes **user messages only** from local session folders across Claude Code (`~/.claude/projects`), OpenAI Codex (`~/.codex/sessions` and `~/.codex/archived_sessions`), Gemini CLI (`~/.gemini/tmp`), and Antigravity (`~/.gemini/antigravity{-cli,}/brain`), skipping assistant responses, tool outputs, sidechains, and injected boilerplate.
+- Stored in a private owner-only (`0600`) SQLite database (`sessions.sqlite`) with incremental `(mtime, size)` sync, pruning of deleted logs, and vector preservation when active sessions append new turns.
+- **TUI (`lctr search`)**: launch directly with `lctr search --sessions`, or press `m` in results focus to cycle into `sessions`. Empty queries show your most recent sessions; typing searches prompts across all harnesses. The preview pane shows session metadata, resume command, and user prompts with the matched prompt marked. `Enter` / `y` copies the native resume command (`claude --resume <id>`, `codex resume <id>`, `gemini --resume <id>`, `agy --resume <id>`), `o` opens the project directory (falling back to the transcript), `r` reveals the transcript file, and `f` cycles the agent filter.
+- **CLI**: `lctr find <query> --mode sessions [--agent claude|codex|gemini|antigravity] [--output tsv|json|jsonl]` works from any directory without a file index. Manage the session index with `lctr sessions scan [--em] [--agent ...]`, `lctr sessions status`, and `lctr sessions clear`.
+- **Hybrid semantic search**: running `lctr sessions scan --em` embeds user messages with EmbeddingGemma 2 so `sessions` mode automatically blends semantic similarity with text/fuzzy matches.
+
 # lctr v0.5.2
 
 Lets the date filters on `lctr find` take relative values such as `7d` or `3mo`.

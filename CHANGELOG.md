@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.9
+
+- Added `sessions` search mode to `lctr search` (`--sessions` or `m` cycle) and `lctr find --mode sessions` for searching user messages across Claude Code, OpenAI Codex, Gemini CLI, and Antigravity sessions.
+- Added `lctr sessions scan [--em] [--agent ...]`, `lctr sessions status`, and `lctr sessions clear` backed by a private `sessions.sqlite` store with incremental sync and optional EmbeddingGemma 2 hybrid semantic search.
+- Added session preview rendering and quick actions (`Enter`/`y` copies native resume command, `o` opens project directory or transcript, `r` reveals transcript, `f` cycles agent filter).
+
 ## 0.5.2
 
 - The `lctr find` date filters accept `today`, `yesterday` and relative values (`12h`, `7d`, `2w`, `3mo`, `1y`) as well as `YYYY-MM-DD`. Added `query::parse_date_at` for parsing against a fixed time.
