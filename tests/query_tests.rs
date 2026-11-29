@@ -133,11 +133,13 @@ fn fuzzy_rank_orders_better_matches_higher() {
 }
 
 #[test]
-fn semantic_mode_joins_the_cycle_after_glob() {
+fn semantic_and_sessions_modes_join_the_cycle_after_glob() {
     use locator::query::QueryMode;
     assert_eq!(QueryMode::Glob.next(), QueryMode::Semantic);
-    assert_eq!(QueryMode::Semantic.next(), QueryMode::Contains);
+    assert_eq!(QueryMode::Semantic.next(), QueryMode::Sessions);
+    assert_eq!(QueryMode::Sessions.next(), QueryMode::Contains);
     assert_eq!(QueryMode::Semantic.label(), "semantic");
+    assert_eq!(QueryMode::Sessions.label(), "sessions");
 }
 
 #[test]
@@ -148,10 +150,18 @@ fn next_available_skips_semantic_when_unavailable() {
         mode = mode.next_available(false);
         assert_ne!(mode, QueryMode::Semantic);
     }
-    assert_eq!(QueryMode::Glob.next_available(false), QueryMode::Contains);
+    assert_eq!(QueryMode::Glob.next_available(false), QueryMode::Sessions);
+    assert_eq!(
+        QueryMode::Sessions.next_available(false),
+        QueryMode::Contains
+    );
     assert_eq!(QueryMode::Glob.next_available(true), QueryMode::Semantic);
     assert_eq!(
         QueryMode::Semantic.next_available(true),
+        QueryMode::Sessions
+    );
+    assert_eq!(
+        QueryMode::Sessions.next_available(true),
         QueryMode::Contains
     );
 }
@@ -167,6 +177,16 @@ fn compiling_semantic_mode_is_an_error() {
 }
 
 #[test]
+fn compiling_sessions_mode_is_an_error() {
+    use locator::query::{CompiledQuery, QueryMode};
+    let error = match CompiledQuery::compile(QueryMode::Sessions, "x") {
+        Ok(_) => panic!("sessions mode must not compile"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("sessions::search"), "{error}");
+}
+
+#[test]
 fn database_search_rejects_semantic_mode_loudly() {
     use locator::db::Database;
     use locator::query::{QueryMode, SearchOptions};
@@ -177,6 +197,19 @@ fn database_search_rejects_semantic_mode_loudly() {
         .search_with_options(&options)
         .expect_err("semantic is not a SQL mode");
     assert!(error.to_string().contains("embed::search"), "{error}");
+}
+
+#[test]
+fn database_search_rejects_sessions_mode_loudly() {
+    use locator::db::Database;
+    use locator::query::{QueryMode, SearchOptions};
+    let db = Database::open_in_memory().expect("db");
+    let mut options = SearchOptions::new("x");
+    options.mode = QueryMode::Sessions;
+    let error = db
+        .search_with_options(&options)
+        .expect_err("sessions is not a file SQL mode");
+    assert!(error.to_string().contains("sessions::search"), "{error}");
 }
 
 #[test]

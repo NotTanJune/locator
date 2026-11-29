@@ -16,6 +16,8 @@ pub enum QueryMode {
     Glob,
     /// Natural-language search over embedded file contents (see `embed::search`).
     Semantic,
+    /// Search user messages across local coding agent sessions (Claude Code, Codex, Gemini, Antigravity).
+    Sessions,
 }
 
 impl QueryMode {
@@ -29,6 +31,7 @@ impl QueryMode {
             Self::Regex => "regex",
             Self::Glob => "glob",
             Self::Semantic => "semantic",
+            Self::Sessions => "sessions",
         }
     }
 
@@ -41,7 +44,8 @@ impl QueryMode {
             Self::Fuzzy => Self::Regex,
             Self::Regex => Self::Glob,
             Self::Glob => Self::Semantic,
-            Self::Semantic => Self::Contains,
+            Self::Semantic => Self::Sessions,
+            Self::Sessions => Self::Contains,
         }
     }
 
@@ -49,7 +53,7 @@ impl QueryMode {
     pub fn next_available(self, semantic_available: bool) -> Self {
         let mut candidate = self.next();
         if !semantic_available {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 if candidate != Self::Semantic {
                     break;
                 }
@@ -173,6 +177,11 @@ impl CompiledQuery {
             QueryMode::Semantic => {
                 return Err(anyhow!(
                     "semantic mode needs embeddings; run `lctr scan <dir> --em`"
+                ))
+            }
+            QueryMode::Sessions => {
+                return Err(anyhow!(
+                    "sessions mode is served by locator::sessions::search"
                 ))
             }
         })
@@ -359,6 +368,7 @@ impl SizeBound {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchFilters {
     pub kind: Option<FileKind>,
+    pub agent: Option<String>,
     pub exts: Vec<String>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,

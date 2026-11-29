@@ -37,10 +37,14 @@ use crate::live_index::LiveIndex;
 #[cfg(test)]
 use crate::live_search::search_live_with_options;
 use crate::live_search::{search_live_streaming_batches_with_options, LiveSearchStatus};
-use crate::open::{copy_path, open_file, FinderRevealSession};
+use crate::open::{copy_path, copy_text, open_file, FinderRevealSession};
 use crate::preview::{self, Preview};
 use crate::query::{
     CompiledQuery, QueryMode, QueryScorer, SearchFilters, SearchOptions, SortField,
+};
+use crate::sessions::{
+    default_sessions_db_path, format_session_preview, AgentKind, SessionHit, SessionMatchKind,
+    SessionRoots, SessionSearchOptions, SessionSearcher,
 };
 
 mod halfblock;
@@ -55,6 +59,8 @@ const TUI_RESULT_LIMIT: usize = usize::MAX;
 /// Semantic hits are ranked, stat'd and given snippets one by one, so the TUI asks for a
 /// page instead of the whole embedded corpus.
 const TUI_SEMANTIC_RESULT_LIMIT: usize = 300;
+/// Cap on session rows rendered in the TUI table.
+const TUI_SESSION_RESULT_LIMIT: usize = 200;
 const NAVIGATION_BURST_WINDOW: Duration = Duration::from_millis(50);
 /// Time the loop spends applying search updates before it yields to keyboard input.
 const RESULT_DRAIN_BUDGET: Duration = Duration::from_millis(4);
@@ -522,8 +528,16 @@ pub fn run_for_current_dir() -> Result<()> {
 }
 
 pub fn run_for_directory(root: impl AsRef<Path>, update_check_disabled: bool) -> Result<()> {
+    run_for_directory_with_mode(root, update_check_disabled, QueryMode::Contains)
+}
+
+pub fn run_for_directory_with_mode(
+    root: impl AsRef<Path>,
+    update_check_disabled: bool,
+    initial_mode: QueryMode,
+) -> Result<()> {
     let backend = search_backend_for_directory(root)?;
-    run_with_backend(backend, update_check_disabled)
+    run_with_backend_and_mode(backend, update_check_disabled, initial_mode)
 }
 
 pub fn run(db: &Database, db_path: PathBuf) -> Result<()> {
@@ -630,10 +644,23 @@ fn enable_keyboard_enhancement() -> bool {
 }
 
 pub fn run_with_backend(search_backend: SearchBackend, update_check_disabled: bool) -> Result<()> {
+    run_with_backend_and_mode(search_backend, update_check_disabled, QueryMode::Contains)
+}
+
+pub fn run_with_backend_and_mode(
+    search_backend: SearchBackend,
+    update_check_disabled: bool,
+    initial_mode: QueryMode,
+) -> Result<()> {
     let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut finder_reveal = run_loop(&mut terminal, search_backend, update_check_disabled)?;
+    let mut finder_reveal = run_loop(
+        &mut terminal,
+        search_backend,
+        update_check_disabled,
+        initial_mode,
+    )?;
     // Restore normal signal handling before waiting for external Finder cleanup.
     drop(guard);
     finder_reveal.close().context("close Finder reveal session")
@@ -676,25 +703,34 @@ fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     search_backend: SearchBackend,
     update_check_disabled: bool,
+    initial_mode: QueryMode,
 ) -> Result<FinderRevealSession> {
     let mut input = SearchInput::default();
     let mut results = Vec::new();
     let mut result_paths = HashSet::new();
     let mut reset_pending = false;
     let mut selection_anchor: Option<String> = None;
-    // Whether `results` came from a semantic search, so only those show semantic details.
+    // Whether `results` came from a semantic or sessions search, so details and actions match.
     let mut results_semantic = false;
+    let mut results_sessions = false;
     let mut results_stamp: u64 = 0;
     let mut row_cache = RowCache::empty();
     let mut selected = TableState::default();
     let mut viewport_start = 0usize;
-    let mut status = String::from("Type to search. Tab or Down to navigate results.");
+    let mut status = if initial_mode == QueryMode::Sessions {
+        String::from("Sessions mode: type to search user prompts (Enter copies resume cmd).")
+    } else {
+        String::from("Type to search. Tab or Down to navigate results.")
+    };
     let mut search_state = SearchState::default();
+    if initial_mode == QueryMode::Sessions {
+        search_state.mark_dirty();
+    }
     let backend_label = search_backend.label();
     let root_label = search_backend.root_label();
     let config = Config::load();
     let mut theme = Theme::load_with_default(&config.theme);
-    let mut mode = QueryMode::Contains;
+    let mut mode = initial_mode;
     let mut sort = SortField::Relevance;
     let mut reverse = matches!(sort, SortField::Modified);
     let mut filters = SearchFilters::new();
@@ -795,6 +831,7 @@ fn run_loop(
                         );
                         selection_anchor = None;
                         results_semantic = request_is_semantic(&options);
+                        results_sessions = request_is_sessions(&options);
                         results_stamp = results_stamp.wrapping_add(1);
                         if status.ends_with(RESULTS_COMPLETE) {
                             status = format!("{} {RESULTS_COMPLETE}", format_count(count));
@@ -820,7 +857,15 @@ fn run_loop(
                     reset_pending = true;
                     loading_query = Some(options.query.clone());
                     next_spinner_deadline = Instant::now();
-                    status = format!("searching {backend_label} for {}", options.query);
+                    status = if request_is_sessions(&options) {
+                        if options.query.trim().is_empty() {
+                            "loading recent sessions".to_string()
+                        } else {
+                            format!("searching sessions for {}", options.query)
+                        }
+                    } else {
+                        format!("searching {backend_label} for {}", options.query)
+                    };
                     needs_draw = true;
                 }
                 SearchUpdate::Append {
@@ -838,6 +883,7 @@ fn run_loop(
                         batch,
                     );
                     results_semantic = request_is_semantic(&options);
+                    results_sessions = request_is_sessions(&options);
                     results_stamp = results_stamp.wrapping_add(1);
                     loading_query = Some(options.query.clone());
                     status = format!("{} results, searching…", format_count(count));
@@ -862,6 +908,7 @@ fn run_loop(
                     reset_pending = false;
                     selection_anchor = None;
                     results_semantic = request_is_semantic(&options);
+                    results_sessions = request_is_sessions(&options);
                     results_stamp = results_stamp.wrapping_add(1);
                     loading_query = None;
                     next_spinner_deadline = Instant::now();
@@ -871,7 +918,11 @@ fn run_loop(
                     if live_backfill {
                         search_state.mark_live_complete(options.query.clone());
                     }
-                    status = format!("{} {RESULTS_COMPLETE}", format_count(count));
+                    status = if results_sessions {
+                        format!("{} sessions", format_count(count))
+                    } else {
+                        format!("{} {RESULTS_COMPLETE}", format_count(count))
+                    };
                     needs_draw = true;
                 }
                 SearchUpdate::Error {
@@ -891,8 +942,9 @@ fn run_loop(
         });
 
         let query = input.as_str();
-        loading_query = still_loading(loading_query.take(), query);
-        if search_state.should_auto_submit(query, backend_label, last_edit.elapsed()) {
+        loading_query = still_loading_for_mode(loading_query.take(), query, mode);
+        if search_state.should_auto_submit_for_mode(query, mode, backend_label, last_edit.elapsed())
+        {
             let options = tui_search_options(query, mode)
                 .with_sort(sort)
                 .with_reverse(reverse)
@@ -902,7 +954,15 @@ fn run_loop(
             }) {
                 search_state.mark_submitted_with_id(options, false, request_id);
                 loading_query = Some(query.to_string());
-                status = format!("searching {backend_label} index for {query}");
+                status = if mode == QueryMode::Sessions {
+                    if query.trim().is_empty() {
+                        "loading recent sessions".to_string()
+                    } else {
+                        format!("searching sessions for {query}")
+                    }
+                } else {
+                    format!("searching {backend_label} index for {query}")
+                };
                 needs_draw = true;
             }
         }
@@ -911,25 +971,27 @@ fn run_loop(
         // query so new/removed files surface without a keystroke. The rerun is
         // a background refresh: no spinner and no status, and its rows replace
         // the visible ones in one step when it completes.
-        if let Some(live) = live_index.as_ref() {
-            let current = live.generation();
-            // A busy filesystem must not continually cancel an active search.
-            if current != live_generation
-                && loading_query.is_none()
-                && !refresh.in_flight(&search_state)
-            {
-                live_generation = current;
-                let query = input.as_str();
-                if should_show_results(query) {
-                    let options = tui_search_options(query, mode)
-                        .with_sort(sort)
-                        .with_reverse(reverse)
-                        .with_filters(filters.clone());
-                    if let Ok(request_id) = search_worker.submit(SearchRequest {
-                        options: options.clone(),
-                    }) {
-                        search_state.mark_submitted_with_id(options, false, request_id);
-                        refresh.start(request_id);
+        if mode != QueryMode::Sessions {
+            if let Some(live) = live_index.as_ref() {
+                let current = live.generation();
+                // A busy filesystem must not continually cancel an active search.
+                if current != live_generation
+                    && loading_query.is_none()
+                    && !refresh.in_flight(&search_state)
+                {
+                    live_generation = current;
+                    let query = input.as_str();
+                    if should_show_results(query) {
+                        let options = tui_search_options(query, mode)
+                            .with_sort(sort)
+                            .with_reverse(reverse)
+                            .with_filters(filters.clone());
+                        if let Ok(request_id) = search_worker.submit(SearchRequest {
+                            options: options.clone(),
+                        }) {
+                            search_state.mark_submitted_with_id(options, false, request_id);
+                            refresh.start(request_id);
+                        }
                     }
                 }
             }
@@ -968,8 +1030,18 @@ fn run_loop(
                     && preview_requested.as_deref() != Some(path.as_str())
                     && preview_pending_since.elapsed() >= PREVIEW_DEBOUNCE
                 {
+                    let req = if results_sessions {
+                        let shared = search_worker.session_details();
+                        let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        match guard.get(path) {
+                            Some(hit) => PreviewRequest::Session(Box::new(hit.clone())),
+                            None => PreviewRequest::File(path.clone()),
+                        }
+                    } else {
+                        PreviewRequest::File(path.clone())
+                    };
                     // A dead preview worker costs the preview pane, not the session.
-                    let _ = preview_worker.tx.send(path.clone());
+                    let _ = preview_worker.tx.send(req);
                     preview_requested = Some(path.clone());
                 }
             }
@@ -1005,7 +1077,17 @@ fn run_loop(
                     results_semantic,
                     selected_path(&selected, &results),
                 );
-                let detail_rows = detail_height(frame.area().height, selected_hit.is_some());
+                let session_details = search_worker.session_details();
+                let session_map = session_details
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let selected_session = selected_path(&selected, &results)
+                    .filter(|_| results_sessions)
+                    .and_then(|path| session_map.get(path));
+                let detail_rows = detail_height(
+                    frame.area().height,
+                    selected_hit.is_some() || selected_session.is_some(),
+                );
                 let top_args = TopPanelArgs {
                     query,
                     root_label: &root_label,
@@ -1146,7 +1228,7 @@ fn run_loop(
                     (chunks[1], None)
                 };
 
-                if search_state.should_render_results(query) {
+                if search_state.should_render_results_for_mode(query, mode) {
                     let capacity = results_area.height.saturating_sub(3).max(1) as usize;
                     let (next_viewport_start, viewport_end) = viewport_range(
                         results.len(),
@@ -1155,89 +1237,143 @@ fn run_loop(
                         viewport_start,
                     );
                     viewport_start = next_viewport_start;
-                    if cache_stale_for_viewport(
-                        &row_cache,
-                        input.as_str(),
-                        mode,
-                        results_stamp,
-                        viewport_start,
-                        viewport_end,
-                    ) {
-                        row_cache = rebuild_viewport_row_cache(
-                            &results,
-                            input.as_str(),
-                            mode,
-                            results_stamp,
-                            viewport_start,
-                            viewport_end,
-                        );
-                    }
-                    let rows = results[viewport_start..viewport_end]
-                        .iter()
-                        .zip(row_cache.rows.iter())
-                        .map(|(result, row_data)| {
-                            result_row(result, backend_label, mode, &theme, row_data, icons_enabled)
-                        })
-                        .collect::<Vec<_>>();
-                    let table = Table::new(
-                        rows,
-                        [
-                            Constraint::Length(2),
-                            Constraint::Percentage(24),
-                            Constraint::Length(10),
-                            Constraint::Length(10),
-                            Constraint::Length(17),
-                            Constraint::Length(8),
-                            Constraint::Length(9),
-                            Constraint::Min(18),
-                        ],
-                    )
-                    .header(
-                        Row::new([
-                            Cell::from(""),
-                            Cell::from("name"),
-                            Cell::from("kind"),
-                            Cell::from("size"),
-                            Cell::from("modified"),
-                            Cell::from("source"),
-                            Cell::from("match"),
-                            Cell::from("path"),
-                        ])
-                        .style(Style::default().fg(theme.muted)),
-                    )
-                    .block(
-                        Block::default()
-                            .title(match &loading_query {
-                                Some(active) if active == query => {
+                    let results_block = Block::default()
+                        .title(match &loading_query {
+                            Some(active) if active == query => {
+                                if mode == QueryMode::Sessions && active.trim().is_empty() {
+                                    format!("{} loading sessions", spinner_glyph(spinner_frame))
+                                } else {
                                     format!("{} searching {active}", spinner_glyph(spinner_frame))
                                 }
-                                _ => format!("results ({})", format_count(results.len())),
-                            })
-                            .title_style(Style::default().fg(theme.ok).add_modifier(Modifier::BOLD))
-                            .borders(Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(if focus == Focus::Results {
-                                Style::default()
-                                    .fg(theme.accent)
-                                    .add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default().fg(theme.muted)
-                            })
-                            .style(Style::default().bg(theme.panel_bg)),
-                    )
-                    .row_highlight_style(
-                        Style::default()
-                            .bg(theme.selected_bg)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("\u{258c} ");
+                            }
+                            _ if results_sessions => {
+                                format!("sessions ({})", format_count(results.len()))
+                            }
+                            _ => format!("results ({})", format_count(results.len())),
+                        })
+                        .title_style(Style::default().fg(theme.ok).add_modifier(Modifier::BOLD))
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(if focus == Focus::Results {
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.muted)
+                        })
+                        .style(Style::default().bg(theme.panel_bg));
                     let mut viewport_state = TableState::default();
                     if let Some(index) = selected.selected() {
                         if index >= viewport_start && index < viewport_end {
                             viewport_state.select(Some(index - viewport_start));
                         }
                     }
-                    frame.render_stateful_widget(table, results_area, &mut viewport_state);
+                    if results_sessions {
+                        let rows = results[viewport_start..viewport_end]
+                            .iter()
+                            .map(|result| {
+                                session_result_row(result, session_map.get(&result.path), &theme)
+                            })
+                            .collect::<Vec<_>>();
+                        let table = Table::new(
+                            rows,
+                            [
+                                Constraint::Length(2),
+                                Constraint::Length(12),
+                                Constraint::Percentage(18),
+                                Constraint::Length(7),
+                                Constraint::Length(17),
+                                Constraint::Length(9),
+                                Constraint::Min(24),
+                            ],
+                        )
+                        .header(
+                            Row::new([
+                                Cell::from(""),
+                                Cell::from("agent"),
+                                Cell::from("project"),
+                                Cell::from("msgs"),
+                                Cell::from("updated"),
+                                Cell::from("match"),
+                                Cell::from("prompt"),
+                            ])
+                            .style(Style::default().fg(theme.muted)),
+                        )
+                        .block(results_block)
+                        .row_highlight_style(
+                            Style::default()
+                                .bg(theme.selected_bg)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                        .highlight_symbol("\u{258c} ");
+                        frame.render_stateful_widget(table, results_area, &mut viewport_state);
+                    } else {
+                        if cache_stale_for_viewport(
+                            &row_cache,
+                            input.as_str(),
+                            mode,
+                            results_stamp,
+                            viewport_start,
+                            viewport_end,
+                        ) {
+                            row_cache = rebuild_viewport_row_cache(
+                                &results,
+                                input.as_str(),
+                                mode,
+                                results_stamp,
+                                viewport_start,
+                                viewport_end,
+                            );
+                        }
+                        let rows = results[viewport_start..viewport_end]
+                            .iter()
+                            .zip(row_cache.rows.iter())
+                            .map(|(result, row_data)| {
+                                result_row(
+                                    result,
+                                    backend_label,
+                                    mode,
+                                    &theme,
+                                    row_data,
+                                    icons_enabled,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let table = Table::new(
+                            rows,
+                            [
+                                Constraint::Length(2),
+                                Constraint::Percentage(24),
+                                Constraint::Length(10),
+                                Constraint::Length(10),
+                                Constraint::Length(17),
+                                Constraint::Length(8),
+                                Constraint::Length(9),
+                                Constraint::Min(18),
+                            ],
+                        )
+                        .header(
+                            Row::new([
+                                Cell::from(""),
+                                Cell::from("name"),
+                                Cell::from("kind"),
+                                Cell::from("size"),
+                                Cell::from("modified"),
+                                Cell::from("source"),
+                                Cell::from("match"),
+                                Cell::from("path"),
+                            ])
+                            .style(Style::default().fg(theme.muted)),
+                        )
+                        .block(results_block)
+                        .row_highlight_style(
+                            Style::default()
+                                .bg(theme.selected_bg)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                        .highlight_symbol("\u{258c} ");
+                        frame.render_stateful_widget(table, results_area, &mut viewport_state);
+                    }
                 } else if !query.is_empty() {
                     let hint = Paragraph::new(if should_show_results(query) {
                         match backend_label {
@@ -1290,19 +1426,32 @@ fn run_loop(
 
                 if has_detail {
                     let hint_line = Line::from(Span::styled(
-                        footer_with_position(focus, selected.selected(), results.len()),
+                        footer_with_position_for_mode(
+                            focus,
+                            selected.selected(),
+                            results.len(),
+                            results_sessions,
+                        ),
                         Style::default().fg(theme.muted).bg(theme.bg),
                     ));
                     let mut detail_lines = vec![hint_line];
-                    let detail_text = selected_detail(&selected, &results, &theme);
-                    for line in detail_text.lines {
-                        detail_lines.push(line);
+                    if let Some(session_hit) = selected_session {
+                        detail_lines.extend(session_detail_lines(
+                            session_hit,
+                            &theme,
+                            usize::from(chunks[2].width),
+                        ));
+                    } else {
+                        let detail_text = selected_detail(&selected, &results, &theme);
+                        for line in detail_text.lines {
+                            detail_lines.push(line);
+                        }
+                        detail_lines.extend(semantic_detail_lines(
+                            selected_hit,
+                            &theme,
+                            usize::from(chunks[2].width),
+                        ));
                     }
-                    detail_lines.extend(semantic_detail_lines(
-                        selected_hit,
-                        &theme,
-                        usize::from(chunks[2].width),
-                    ));
                     let detail = Paragraph::new(detail_lines)
                         .style(Style::default().fg(theme.muted))
                         .wrap(Wrap { trim: false })
@@ -1433,10 +1582,30 @@ fn run_loop(
                     }
                     KeyCode::Enter => {
                         let query = input.as_str();
-                        let live_backfill =
-                            backend_label != "indexed" && !search_state.live_complete_for(query);
-                        if selected_path(&selected, &results).is_some() {
-                            if let Some(path) = selected_path(&selected, &results) {
+                        let live_backfill = mode != QueryMode::Sessions
+                            && backend_label != "indexed"
+                            && !search_state.live_complete_for(query);
+                        if let Some(path) = selected_path(&selected, &results) {
+                            if results_sessions {
+                                let cmd = {
+                                    let shared = search_worker.session_details();
+                                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                    guard.get(path).map(|hit| hit.resume_command.clone())
+                                };
+                                match cmd {
+                                    Some(resume) => match copy_text(&resume) {
+                                        Ok(()) => {
+                                            status = format!("copied resume command: {resume}");
+                                        }
+                                        Err(error) => {
+                                            status = format!("copy failed: {error:#}");
+                                        }
+                                    },
+                                    None => {
+                                        status = "session metadata unavailable".to_string();
+                                    }
+                                }
+                            } else {
                                 match open_file(Path::new(path)) {
                                     Ok(()) => {
                                         record_access_if_indexed(&watch_target, path);
@@ -1487,12 +1656,58 @@ fn run_loop(
                     }
                     KeyCode::PageDown => move_selection(&mut selected, results.len(), 10),
                     KeyCode::PageUp => move_selection(&mut selected, results.len(), -10),
-                    KeyCode::Char('o') | KeyCode::Enter => {
+                    KeyCode::Enter => {
                         if let Some(path) = selected_path(&selected, &results) {
-                            match open_file(Path::new(path)) {
+                            if results_sessions {
+                                let cmd = {
+                                    let shared = search_worker.session_details();
+                                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                    guard.get(path).map(|hit| hit.resume_command.clone())
+                                };
+                                match cmd {
+                                    Some(resume) => match copy_text(&resume) {
+                                        Ok(()) => {
+                                            status = format!("copied resume command: {resume}");
+                                        }
+                                        Err(error) => {
+                                            status = format!("copy failed: {error:#}");
+                                        }
+                                    },
+                                    None => {
+                                        status = "session metadata unavailable".to_string();
+                                    }
+                                }
+                            } else {
+                                match open_file(Path::new(path)) {
+                                    Ok(()) => {
+                                        record_access_if_indexed(&watch_target, path);
+                                        status = format!("opened {path}");
+                                    }
+                                    Err(error) => {
+                                        status = format!("open failed: {error:#}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('o') => {
+                        if let Some(path) = selected_path(&selected, &results) {
+                            let target = if results_sessions {
+                                let shared = search_worker.session_details();
+                                let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                guard
+                                    .get(path)
+                                    .map(SessionHit::open_target)
+                                    .unwrap_or_else(|| PathBuf::from(path))
+                            } else {
+                                PathBuf::from(path)
+                            };
+                            match open_file(&target) {
                                 Ok(()) => {
-                                    record_access_if_indexed(&watch_target, path);
-                                    status = format!("opened {path}");
+                                    if !results_sessions {
+                                        record_access_if_indexed(&watch_target, path);
+                                    }
+                                    status = format!("opened {}", target.display());
                                 }
                                 Err(error) => {
                                     status = format!("open failed: {error:#}");
@@ -1527,32 +1742,76 @@ fn run_loop(
                     }
                     KeyCode::Char('y') => {
                         if let Some(path) = selected_path(&selected, &results) {
-                            match copy_path(Path::new(path)) {
-                                Ok(()) => {
-                                    record_access_if_indexed(&watch_target, path);
-                                    status = format!("copied {path}");
+                            if results_sessions {
+                                let cmd = {
+                                    let shared = search_worker.session_details();
+                                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                    guard
+                                        .get(path)
+                                        .map(|hit| hit.resume_command.clone())
+                                        .unwrap_or_else(|| path.to_string())
+                                };
+                                match copy_text(&cmd) {
+                                    Ok(()) => {
+                                        status = format!("copied resume command: {cmd}");
+                                    }
+                                    Err(error) => {
+                                        status = format!("copy failed: {error:#}");
+                                    }
                                 }
-                                Err(error) => {
-                                    status = format!("copy failed: {error:#}");
+                            } else {
+                                match copy_path(Path::new(path)) {
+                                    Ok(()) => {
+                                        record_access_if_indexed(&watch_target, path);
+                                        status = format!("copied {path}");
+                                    }
+                                    Err(error) => {
+                                        status = format!("copy failed: {error:#}");
+                                    }
                                 }
                             }
                         }
                     }
                     KeyCode::Char('m') => {
+                        let prev_mode = mode;
                         mode = mode.next_available(semantic_available);
+                        if prev_mode == QueryMode::Sessions && mode != QueryMode::Sessions {
+                            filters.agent = None;
+                            results_sessions = false;
+                            if !should_show_results(input.as_str()) {
+                                clear_results(&mut results, &mut result_paths, &mut selected);
+                                preview_target = None;
+                                preview_requested = None;
+                                preview_state = None;
+                            }
+                        }
                         search_state.mark_dirty();
                         last_edit = Instant::now();
                         status = format!("mode: {}", mode.label());
                         if mode == QueryMode::Semantic && !semantic_loaded {
                             status =
                                 "mode: semantic (loads the model on the first search)".to_string();
+                        } else if mode == QueryMode::Sessions {
+                            status =
+                                "mode: sessions (searching user messages; Enter copies resume cmd)"
+                                    .to_string();
                         }
                     }
                     KeyCode::Char('f') => {
-                        filters = cycle_kind_filter(filters);
-                        search_state.mark_dirty();
-                        last_edit = Instant::now();
-                        status = "type filter changed".to_string();
+                        if mode == QueryMode::Sessions {
+                            filters = cycle_agent_filter(filters);
+                            search_state.mark_dirty();
+                            last_edit = Instant::now();
+                            status = format!(
+                                "agent filter: {}",
+                                filters.agent.as_deref().unwrap_or("all")
+                            );
+                        } else {
+                            filters = cycle_kind_filter(filters);
+                            search_state.mark_dirty();
+                            last_edit = Instant::now();
+                            status = "type filter changed".to_string();
+                        }
                     }
                     KeyCode::Char('s') => {
                         sort = sort.next();
@@ -1672,6 +1931,8 @@ fn search_hybrid(db: &Database, root: &Path, options: &SearchOptions) -> Result<
 
 /// Latest semantic hits keyed by path: (similarity, snippet). Shared with the semantic thread.
 type SemanticDetails = Arc<Mutex<HashMap<String, (f32, String)>>>;
+/// Latest coding agent session hits keyed by transcript source_path.
+type SessionDetails = Arc<Mutex<HashMap<String, SessionHit>>>;
 
 struct SearchWorker {
     tx: Sender<QueuedSearchRequest>,
@@ -1681,6 +1942,8 @@ struct SearchWorker {
     semantic_index: Option<PathBuf>,
     semantic_tx: Option<Sender<QueuedSearchRequest>>,
     semantic_details: SemanticDetails,
+    session_tx: Option<Sender<QueuedSearchRequest>>,
+    session_details: SessionDetails,
 }
 
 impl SearchWorker {
@@ -1700,6 +1963,8 @@ impl SearchWorker {
             semantic_index,
             semantic_tx: None,
             semantic_details: Arc::new(Mutex::new(HashMap::new())),
+            session_tx: None,
+            session_details: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1708,6 +1973,13 @@ impl SearchWorker {
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         if request_is_semantic(&request.options) {
             self.submit_semantic(QueuedSearchRequest {
+                request_id,
+                request,
+            })?;
+            return Ok(request_id);
+        }
+        if request_is_sessions(&request.options) {
+            self.submit_sessions(QueuedSearchRequest {
                 request_id,
                 request,
             })?;
@@ -1741,9 +2013,29 @@ impl SearchWorker {
         }
     }
 
+    /// Sends a session search request to the session worker thread, starting it on first use.
+    fn submit_sessions(&mut self, request: QueuedSearchRequest) -> Result<()> {
+        if self.session_tx.is_none() {
+            let (tx, rx) = mpsc::channel::<QueuedSearchRequest>();
+            let result_tx = self.result_tx.clone();
+            let details = Arc::clone(&self.session_details);
+            thread::spawn(move || session_worker_loop(rx, result_tx, details));
+            self.session_tx = Some(tx);
+        }
+        match self.session_tx.as_ref() {
+            Some(tx) => tx.send(request).context("send session search request"),
+            None => Err(anyhow::anyhow!("session search worker is not running")),
+        }
+    }
+
     /// Shared map of the latest semantic hits, read by the detail panel.
     fn semantic_details(&self) -> SemanticDetails {
         Arc::clone(&self.semantic_details)
+    }
+
+    /// Shared map of the latest session hits, read by the table, preview, and actions.
+    fn session_details(&self) -> SessionDetails {
+        Arc::clone(&self.session_details)
     }
 
     fn try_recv(&mut self) -> Option<SearchResponse> {
@@ -2138,6 +2430,213 @@ fn request_is_semantic(options: &SearchOptions) -> bool {
     options.mode == QueryMode::Semantic
 }
 
+/// True for requests that go to the coding agent sessions worker.
+fn request_is_sessions(options: &SearchOptions) -> bool {
+    options.mode == QueryMode::Sessions
+}
+
+fn session_detail_lines(hit: &SessionHit, theme: &Theme, width: usize) -> Vec<Line<'static>> {
+    let label_resume = "resume ";
+    let dir_part = hit
+        .cwd
+        .as_deref()
+        .map(|cwd| format!("  \u{b7}  {cwd}"))
+        .unwrap_or_default();
+    let line1 = Line::from(vec![
+        Span::styled(label_resume, Style::default().fg(theme.muted)),
+        Span::styled(
+            hit.resume_command.clone(),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(dir_part, Style::default().fg(theme.muted)),
+    ]);
+
+    let match_label = match hit.match_kind {
+        SessionMatchKind::Recent => "prompt ".to_string(),
+        SessionMatchKind::Text => "match ".to_string(),
+        SessionMatchKind::Semantic => format!("semantic ({:.2}) ", hit.score),
+        SessionMatchKind::Hybrid => format!("hybrid ({:.2}) ", hit.score),
+    };
+    let room = width.saturating_sub(match_label.chars().count()).max(1);
+    let snippet = fit_one_line(&hit.matched_message, room);
+    let line2 = Line::from(vec![
+        Span::styled(match_label, Style::default().fg(theme.muted)),
+        Span::styled(snippet, Style::default().fg(theme.text)),
+    ]);
+
+    vec![line1, line2]
+}
+
+fn agent_color(agent: AgentKind, theme: &Theme) -> Color {
+    match agent {
+        AgentKind::Claude => theme.accent,
+        AgentKind::Codex => theme.ok,
+        AgentKind::Gemini => theme.warn,
+        AgentKind::Antigravity => theme.accent,
+    }
+}
+
+fn session_result_row<'a>(
+    result: &'a SearchResult,
+    hit: Option<&SessionHit>,
+    theme: &Theme,
+) -> Row<'a> {
+    let (agent_label, agent_style, project, msgs, updated, match_col, prompt) = match hit {
+        Some(h) => {
+            let match_str = match h.match_kind {
+                SessionMatchKind::Recent => "recent".to_string(),
+                SessionMatchKind::Text => "text".to_string(),
+                SessionMatchKind::Semantic => format!("sem {:.2}", h.score),
+                SessionMatchKind::Hybrid => format!("hyb {:.2}", h.score),
+            };
+            (
+                h.agent.as_str().to_string(),
+                Style::default()
+                    .fg(agent_color(h.agent, theme))
+                    .add_modifier(Modifier::BOLD),
+                h.project_name.clone(),
+                format!("{}", h.message_count),
+                format_date(h.updated_at),
+                match_str,
+                fit_one_line(&h.matched_message, 120),
+            )
+        }
+        None => (
+            result.kind.clone(),
+            Style::default().fg(theme.accent),
+            result.name.clone(),
+            format!("{}", result.size_bytes),
+            format_date(result.modified_at),
+            "session".to_string(),
+            result.path.clone(),
+        ),
+    };
+
+    Row::new([
+        Cell::from(""),
+        Cell::from(agent_label).style(agent_style),
+        Cell::from(project).style(Style::default().fg(theme.text)),
+        Cell::from(msgs).style(Style::default().fg(theme.warn)),
+        Cell::from(updated).style(Style::default().fg(theme.ok)),
+        Cell::from(match_col).style(Style::default().fg(theme.muted)),
+        Cell::from(prompt).style(Style::default().fg(theme.text)),
+    ])
+}
+
+/// Runs coding agent session searches on a background thread. Incrementally syncs
+/// session transcripts once on startup, and loads the text embedder only when
+/// embedded session vectors exist and the model is installed.
+fn session_worker_loop(
+    query_rx: Receiver<QueuedSearchRequest>,
+    result_tx: Sender<SearchUpdate>,
+    details: SessionDetails,
+) {
+    semantic_worker_with(query_rx, result_tx, |pending, query_rx, result_tx| {
+        serve_session_requests(pending, query_rx, result_tx, &details)
+    });
+}
+
+fn serve_session_requests(
+    pending: &mut Option<QueuedSearchRequest>,
+    query_rx: &Receiver<QueuedSearchRequest>,
+    result_tx: &Sender<SearchUpdate>,
+    details: &SessionDetails,
+) -> Result<()> {
+    let db_path = default_sessions_db_path()?;
+    let roots = SessionRoots::default_roots();
+    let mut searcher = SessionSearcher::open_and_sync(&db_path, &roots)?;
+
+    let embedder_cfg = if searcher.has_vectors() {
+        embedder_config_for_search().ok()
+    } else {
+        None
+    };
+
+    if let Some(config) = embedder_cfg {
+        let embedded_res = with_embedder(&config, |embedder| {
+            while let Some(request) = pending.take() {
+                let request = pending.insert(latest_queued_request(request, query_rx));
+                run_session_request(&mut searcher, Some(embedder), request, result_tx, details);
+                *pending = query_rx.recv().ok();
+            }
+            Ok(())
+        });
+        if embedded_res.is_ok() {
+            return Ok(());
+        }
+        // If loading the embedder fails, fall back cleanly to instant text/fuzzy search.
+    }
+
+    while let Some(request) = pending.take() {
+        let request = pending.insert(latest_queued_request(request, query_rx));
+        run_session_request(&mut searcher, None, request, result_tx, details);
+        *pending = query_rx.recv().ok();
+    }
+    Ok(())
+}
+
+fn run_session_request(
+    searcher: &mut SessionSearcher,
+    embedder: Option<&mut dyn Embedder>,
+    request: &QueuedSearchRequest,
+    result_tx: &Sender<SearchUpdate>,
+    details: &SessionDetails,
+) {
+    let request_id = request.request_id;
+    let options = request.request.options.clone();
+    let _ = result_tx.send(SearchUpdate::Reset {
+        request_id,
+        options: options.clone(),
+    });
+    let session_opts = SessionSearchOptions::from_search_options(&options);
+    match searcher.search(&session_opts, embedder) {
+        Ok(hits) => {
+            let map: HashMap<String, SessionHit> = hits
+                .iter()
+                .map(|hit| (hit.source_path.clone(), hit.clone()))
+                .collect();
+            if let Ok(mut shared) = details.lock() {
+                *shared = map;
+            }
+            let results: Vec<SearchResult> = hits
+                .into_iter()
+                .map(|hit| SearchResult {
+                    path: hit.source_path,
+                    name: hit.project_name,
+                    kind: hit.agent.as_str().to_string(),
+                    extension: None,
+                    size_bytes: hit.message_count as u64,
+                    created_at: None,
+                    modified_at: hit.updated_at,
+                })
+                .collect();
+            let count = results.len();
+            let _ = result_tx.send(SearchUpdate::Append {
+                request_id,
+                options: options.clone(),
+                results,
+                count,
+            });
+            let _ = result_tx.send(SearchUpdate::Complete {
+                request_id,
+                options,
+                count,
+                final_results: None,
+                live_backfill: false,
+            });
+        }
+        Err(error) => {
+            let _ = result_tx.send(SearchUpdate::Error {
+                request_id,
+                options,
+                error: format!("{error:#}"),
+            });
+        }
+    }
+}
+
 /// Map the detail panel reads: path to (similarity, snippet).
 fn semantic_detail_map(hits: &[SemanticHit]) -> HashMap<String, (f32, String)> {
     hits.iter()
@@ -2365,19 +2864,32 @@ fn should_show_results(query: &str) -> bool {
     query.chars().filter(|ch| ch.is_alphanumeric()).count() >= 2
 }
 
+fn should_show_results_for_mode(query: &str, mode: QueryMode) -> bool {
+    mode == QueryMode::Sessions || should_show_results(query)
+}
+
 fn tui_search_options(query: &str, mode: QueryMode) -> SearchOptions {
-    let limit = if mode == QueryMode::Semantic {
-        TUI_SEMANTIC_RESULT_LIMIT
-    } else {
-        TUI_RESULT_LIMIT
+    let limit = match mode {
+        QueryMode::Semantic => TUI_SEMANTIC_RESULT_LIMIT,
+        QueryMode::Sessions => TUI_SESSION_RESULT_LIMIT,
+        _ => TUI_RESULT_LIMIT,
     };
     SearchOptions::new(query).with_mode(mode).with_limit(limit)
 }
 
 /// The query still shown as loading. A query edited below two searchable characters gets no
 /// new search and rejects the in-flight completion, so nothing else would clear it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn still_loading(loading_query: Option<String>, query: &str) -> Option<String> {
     loading_query.filter(|_| should_show_results(query))
+}
+
+fn still_loading_for_mode(
+    loading_query: Option<String>,
+    query: &str,
+    mode: QueryMode,
+) -> Option<String> {
+    loading_query.filter(|_| should_show_results_for_mode(query, mode))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2486,6 +2998,7 @@ impl SearchState {
         self.last_live_query = None;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn should_submit(&self, query: &str) -> bool {
         should_show_results(query)
             && (self.dirty
@@ -2495,9 +3008,39 @@ impl SearchState {
                     .is_none_or(|options| options.query != query))
     }
 
+    fn should_submit_for_mode(&self, query: &str, mode: QueryMode) -> bool {
+        should_show_results_for_mode(query, mode)
+            && (self.dirty
+                || self
+                    .last_submitted
+                    .as_ref()
+                    .is_none_or(|options| options.query != query || options.mode != mode))
+    }
+
+    #[allow(dead_code)]
     fn should_auto_submit(&self, query: &str, backend_label: &str, elapsed: Duration) -> bool {
         (backend_label != "live" || self.last_submitted.is_some())
             && self.should_submit(query)
+            && elapsed >= Duration::from_millis(150)
+    }
+
+    fn should_auto_submit_for_mode(
+        &self,
+        query: &str,
+        mode: QueryMode,
+        backend_label: &str,
+        elapsed: Duration,
+    ) -> bool {
+        if mode == QueryMode::Sessions {
+            let debounce = if self.last_submitted.is_none() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(120)
+            };
+            return self.should_submit_for_mode(query, mode) && elapsed >= debounce;
+        }
+        (backend_label != "live" || self.last_submitted.is_some())
+            && self.should_submit_for_mode(query, mode)
             && elapsed >= Duration::from_millis(150)
     }
 
@@ -2535,12 +3078,21 @@ impl SearchState {
                 .is_some_and(|options| options == response_options)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn should_render_results(&self, query: &str) -> bool {
         should_show_results(query)
             && self
                 .last_submitted
                 .as_ref()
                 .is_some_and(|options| options.query == query)
+    }
+
+    fn should_render_results_for_mode(&self, query: &str, mode: QueryMode) -> bool {
+        should_show_results_for_mode(query, mode)
+            && self
+                .last_submitted
+                .as_ref()
+                .is_some_and(|options| options.query == query && options.mode == mode)
     }
 
     fn mark_live_complete(&mut self, query: String) {
@@ -2573,32 +3125,67 @@ enum PreviewRender {
     Image(Box<HalfblockImage>),
 }
 
+enum PreviewRequest {
+    File(String),
+    Session(Box<SessionHit>),
+}
+
+impl PreviewRequest {
+    fn key(&self) -> &str {
+        match self {
+            Self::File(path) => path.as_str(),
+            Self::Session(hit) => hit.source_path.as_str(),
+        }
+    }
+}
+
+impl From<&str> for PreviewRequest {
+    fn from(path: &str) -> Self {
+        Self::File(path.to_string())
+    }
+}
+
+impl From<String> for PreviewRequest {
+    fn from(path: String) -> Self {
+        Self::File(path)
+    }
+}
+
 /// A slow filesystem read or decoder must never own the keyboard thread.
 /// Dropping the channels does not wait for an in-flight preview.
 struct PreviewWorker {
-    tx: Sender<String>,
+    tx: Sender<PreviewRequest>,
     rx: Receiver<(String, Preview)>,
 }
 
 impl PreviewWorker {
     fn spawn() -> Self {
-        Self::spawn_with(|path| preview::preview_for(Path::new(path), PREVIEW_MAX_LINES))
+        Self::spawn_with_request(|req| match req {
+            PreviewRequest::File(path) => preview::preview_for(Path::new(path), PREVIEW_MAX_LINES),
+            PreviewRequest::Session(hit) => format_session_preview(hit, None, PREVIEW_MAX_LINES),
+        })
     }
 
+    #[cfg(test)]
     fn spawn_with(render: impl Fn(&str) -> Preview + Send + 'static) -> Self {
-        let (tx, requests) = mpsc::channel::<String>();
+        Self::spawn_with_request(move |req| render(req.key()))
+    }
+
+    fn spawn_with_request(render: impl Fn(&PreviewRequest) -> Preview + Send + 'static) -> Self {
+        let (tx, requests) = mpsc::channel::<PreviewRequest>();
         let (responses, rx) = mpsc::channel();
         thread::spawn(move || {
-            while let Ok(mut path) = requests.recv() {
+            while let Ok(mut req) = requests.recv() {
                 // Skip selections passed while the previous file was decoding.
                 while let Ok(newer) = requests.try_recv() {
-                    path = newer;
+                    req = newer;
                 }
+                let key = req.key().to_string();
                 // A decoder panic must not kill the worker and with it every later preview.
                 let preview =
-                    crate::panic_guard::catch_quiet(std::panic::AssertUnwindSafe(|| render(&path)))
+                    crate::panic_guard::catch_quiet(std::panic::AssertUnwindSafe(|| render(&req)))
                         .unwrap_or_else(|_| Preview::Info(vec![Line::from("preview failed")]));
-                if responses.send((path, preview)).is_err() {
+                if responses.send((key, preview)).is_err() {
                     break;
                 }
             }
@@ -2724,9 +3311,13 @@ fn render_help_overlay(frame: &mut Frame, theme: &Theme) {
         entry("o / Enter", "open file"),
         entry("r", "reveal in Finder"),
         entry("y", "copy path"),
-        entry("m", "cycle match mode"),
+        entry("m", "cycle match mode (incl. sessions)"),
         entry("m (embedded)", "semantic mode, once lctr scan --em has run"),
-        entry("f", "cycle type filter"),
+        entry(
+            "m (sessions)",
+            "search coding agent prompts (Enter copies resume, o opens dir)",
+        ),
+        entry("f", "cycle type filter (or agent in sessions mode)"),
         entry("s / S", "sort field / direction"),
         entry("t", "cycle theme"),
         entry("w", "toggle live watch"),
@@ -3078,17 +3669,24 @@ fn top_controls_line(args: &TopPanelArgs<'_>) -> Line<'static> {
     let mut spans = Vec::new();
     spans.extend(field("mode", args.mode.label().to_string()));
     spans.extend(field("sort", sort_label(args.sort, args.reverse)));
-    spans.extend(field("type", filter_label(args.filters)));
-    spans.push(Span::styled(
-        format!(
-            "ext:{} size:{} date:{}",
-            ext_filter_label(args.filters),
-            size_filter_label(args.filters),
-            date_filter_label(args.filters)
-        ),
-        Style::default().fg(args.theme.muted),
-    ));
-    spans.push(Span::raw("  "));
+    if args.mode == QueryMode::Sessions {
+        spans.extend(field(
+            "agent",
+            args.filters.agent.as_deref().unwrap_or("all").to_string(),
+        ));
+    } else {
+        spans.extend(field("type", filter_label(args.filters)));
+        spans.push(Span::styled(
+            format!(
+                "ext:{} size:{} date:{}",
+                ext_filter_label(args.filters),
+                size_filter_label(args.filters),
+                date_filter_label(args.filters)
+            ),
+            Style::default().fg(args.theme.muted),
+        ));
+        spans.push(Span::raw("  "));
+    }
     spans.extend(field("theme", args.theme.name.label().to_string()));
     Line::from(spans)
 }
@@ -3377,7 +3975,32 @@ pub(crate) fn footer_hint(focus: Focus) -> &'static str {
     }
 }
 
+fn footer_hint_for_mode(focus: Focus, sessions: bool) -> &'static str {
+    if sessions {
+        match focus {
+            Focus::Search => {
+                "type to search prompts \u{00b7} \u{2193}/\u{21e5} sessions \u{00b7} \u{23ce} copy resume \u{00b7} esc quit"
+            }
+            Focus::Results => {
+                "j/k move \u{00b7} \u{23ce}/y copy resume \u{00b7} o open dir \u{00b7} r reveal log \u{00b7} m mode \u{00b7} f agent \u{00b7} / search"
+            }
+        }
+    } else {
+        footer_hint(focus)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn footer_with_position(focus: Focus, selected: Option<usize>, total: usize) -> String {
+    footer_with_position_for_mode(focus, selected, total, false)
+}
+
+fn footer_with_position_for_mode(
+    focus: Focus,
+    selected: Option<usize>,
+    total: usize,
+    sessions: bool,
+) -> String {
     let position = selected
         .filter(|index| *index < total)
         .map_or(0, |index| index + 1);
@@ -3385,7 +4008,7 @@ fn footer_with_position(focus: Focus, selected: Option<usize>, total: usize) -> 
         "{}/{} \u{00b7} {}",
         format_count(position),
         format_count(total),
-        footer_hint(focus)
+        footer_hint_for_mode(focus, sessions)
     )
 }
 
@@ -3428,6 +4051,17 @@ fn date_filter_label(filters: &SearchFilters) -> String {
     } else {
         "all".to_string()
     }
+}
+
+fn cycle_agent_filter(mut filters: SearchFilters) -> SearchFilters {
+    filters.agent = match filters.agent.as_deref() {
+        None => Some("claude".to_string()),
+        Some("claude") => Some("codex".to_string()),
+        Some("codex") => Some("gemini".to_string()),
+        Some("gemini") => Some("antigravity".to_string()),
+        _ => None,
+    };
+    filters
 }
 
 fn cycle_kind_filter(filters: SearchFilters) -> SearchFilters {
@@ -5000,5 +5634,70 @@ mod tests {
         let all = lines.join("\n");
         assert!(all.contains("/tmp"));
         assert!(all.contains("results"));
+    }
+
+    #[test]
+    fn sessions_mode_allows_empty_query_and_cycles_agent_filter() {
+        use super::{cycle_agent_filter, should_show_results_for_mode};
+        assert!(should_show_results_for_mode("", QueryMode::Sessions));
+        assert!(!should_show_results_for_mode("", QueryMode::Contains));
+
+        let mut state = SearchState::default();
+        state.mark_dirty();
+        assert!(state.should_auto_submit_for_mode("", QueryMode::Sessions, "live", Duration::ZERO));
+        assert!(!state.should_auto_submit_for_mode(
+            "",
+            QueryMode::Contains,
+            "live",
+            Duration::from_secs(1)
+        ));
+
+        let mut filters = SearchFilters::new();
+        assert_eq!(filters.agent, None);
+        filters = cycle_agent_filter(filters);
+        assert_eq!(filters.agent.as_deref(), Some("claude"));
+        filters = cycle_agent_filter(filters);
+        assert_eq!(filters.agent.as_deref(), Some("codex"));
+        filters = cycle_agent_filter(filters);
+        assert_eq!(filters.agent.as_deref(), Some("gemini"));
+        filters = cycle_agent_filter(filters);
+        assert_eq!(filters.agent.as_deref(), Some("antigravity"));
+        filters = cycle_agent_filter(filters);
+        assert_eq!(filters.agent, None);
+    }
+
+    #[test]
+    fn sessions_detail_and_footer_show_resume_command() {
+        use super::{
+            footer_with_position_for_mode, session_detail_lines, AgentKind, SessionHit,
+            SessionMatchKind,
+        };
+        let theme = Theme::load_with_default("default");
+        let hit = SessionHit {
+            agent: AgentKind::Claude,
+            session_id: "abc-123".to_string(),
+            source_path: "/tmp/abc-123.jsonl".to_string(),
+            cwd: Some("/Users/dev/locator".to_string()),
+            project_name: "locator".to_string(),
+            updated_at: None,
+            message_count: 3,
+            matched_message: "Fix the terminal flicker".to_string(),
+            matched_ordinal: 0,
+            score: 0.91,
+            match_kind: SessionMatchKind::Hybrid,
+            resume_command: "claude --resume abc-123".to_string(),
+        };
+        let lines = session_detail_lines(&hit, &theme, 100);
+        assert_eq!(lines.len(), 2);
+        let first = line_text(&lines[0]);
+        let second = line_text(&lines[1]);
+        assert!(first.contains("claude --resume abc-123"), "{first}");
+        assert!(first.contains("/Users/dev/locator"), "{first}");
+        assert!(second.contains("hybrid (0.91)"), "{second}");
+        assert!(second.contains("Fix the terminal flicker"), "{second}");
+
+        let footer = footer_with_position_for_mode(Focus::Results, Some(0), 4, true);
+        assert!(footer.contains("copy resume"), "{footer}");
+        assert!(footer.contains("open dir"), "{footer}");
     }
 }

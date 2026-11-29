@@ -948,12 +948,16 @@ fn reveal_once(path: &Path) -> Result<()> {
     run_launch(&reveal_spec(CURRENT_PLATFORM, path)?, "reveal", path)
 }
 
-pub fn copy_path(path: &Path) -> Result<()> {
+pub fn copy_text(text: &str) -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().context("open clipboard")?;
     clipboard
-        .set_text(path.to_string_lossy().to_string())
-        .context("copy path")?;
+        .set_text(text.to_string())
+        .context("copy text to clipboard")?;
     Ok(())
+}
+
+pub fn copy_path(path: &Path) -> Result<()> {
+    copy_text(&path.to_string_lossy()).context("copy path")
 }
 
 #[cfg(test)]

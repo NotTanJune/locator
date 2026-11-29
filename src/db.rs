@@ -394,6 +394,11 @@ impl Database {
                 "semantic search is served by locator::embed::search"
             ));
         }
+        if options.mode == QueryMode::Sessions {
+            return Err(anyhow::anyhow!(
+                "session search is served by locator::sessions::search"
+            ));
+        }
         options.validate()?;
         if options.limit == 0 {
             return Ok(Vec::new());
@@ -453,6 +458,11 @@ impl Database {
         if options.mode == QueryMode::Semantic {
             return Err(anyhow::anyhow!(
                 "semantic search is served by locator::embed::search"
+            ));
+        }
+        if options.mode == QueryMode::Sessions {
+            return Err(anyhow::anyhow!(
+                "session search is served by locator::sessions::search"
             ));
         }
         options.validate()?;

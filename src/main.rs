@@ -91,6 +91,8 @@ enum Commands {
     Search {
         #[arg(default_value_os_t = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))]
         root: PathBuf,
+        #[arg(long, help = "Start in coding agent sessions search mode")]
+        sessions: bool,
         #[arg(long)]
         no_update_check: bool,
     },
@@ -117,6 +119,11 @@ enum Commands {
     Embed {
         #[command(subcommand)]
         action: EmbedCommand,
+    },
+    /// Index and inspect local coding agent sessions (Claude Code, Codex, Gemini, Antigravity)
+    Sessions {
+        #[command(subcommand)]
+        action: SessionsCommand,
     },
     /// Generate shell completions for bash, zsh, fish, powershell, or elvish
     Completions {
@@ -188,6 +195,27 @@ enum EmbedCommand {
     },
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum SessionsCommand {
+    /// Scan local coding agent session folders (user messages only)
+    Scan {
+        #[arg(
+            long,
+            help = "Also embed user messages with EmbeddingGemma 2 for semantic session search"
+        )]
+        em: bool,
+        #[arg(
+            long,
+            help = "Only scan one coding agent: claude, codex, gemini, or antigravity"
+        )]
+        agent: Option<String>,
+    },
+    /// Show indexed sessions, message counts, and embedding status
+    Status,
+    /// Delete the local sessions index database
+    Clear,
+}
+
 /// Output format for `lctr find`. Default `tsv` preserves the existing format.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 enum OutputFormat {
@@ -211,6 +239,9 @@ struct FindArgs {
     reverse: bool,
     #[arg(long = "type")]
     kind: Option<String>,
+    /// Filter `--mode sessions` results by coding agent (claude, codex, gemini, antigravity)
+    #[arg(long)]
+    agent: Option<String>,
     #[arg(long)]
     ext: Option<String>,
     #[arg(long)]
@@ -363,14 +394,26 @@ fn main() -> Result<()> {
         }
         Commands::Search {
             root,
+            sessions,
             no_update_check,
         } => {
             if no_update_check {
                 locator::update_check::persist_disable();
             }
-            locator::tui::run_for_directory(root, no_update_check)?;
+            let initial_mode = if sessions {
+                QueryMode::Sessions
+            } else {
+                QueryMode::Contains
+            };
+            locator::tui::run_for_directory_with_mode(root, no_update_check, initial_mode)?;
         }
         Commands::Find(args) => {
+            if args.mode == QueryMode::Sessions {
+                let options = build_session_search_options(&args)?;
+                let hits = locator::sessions::query_sessions(&options)?;
+                print_session_hits(&hits, args.output)?;
+                return Ok(());
+            }
             let db = Database::open_default_for_search()?;
             let options = build_search_options(&args)?;
             if options.mode == QueryMode::Semantic {
@@ -439,6 +482,7 @@ fn main() -> Result<()> {
         }
         Commands::Config { action } => handle_config(action)?,
         Commands::Embed { action } => handle_embed(action)?,
+        Commands::Sessions { action } => handle_sessions(action)?,
         Commands::Completions { shell } => {
             use clap::CommandFactory;
             let mut cmd = Cli::command();
@@ -485,6 +529,91 @@ fn print_semantic_hits(hits: &[locator::embed::SemanticHit], output: OutputForma
         OutputFormat::Jsonl => {
             for hit in hits {
                 println!("{}", serde_json::to_string(&semantic_json(hit))?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_sessions(action: SessionsCommand) -> Result<()> {
+    match action {
+        SessionsCommand::Scan { em, agent } => {
+            let parsed_agent = match agent.as_deref() {
+                Some(raw) => Some(locator::sessions::AgentKind::parse(raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown agent '{raw}', expected claude, codex, gemini, or antigravity"
+                    )
+                })?),
+                None => None,
+            };
+            locator::sessions::run_sessions_scan(em, parsed_agent)
+        }
+        SessionsCommand::Status => {
+            print!("{}", locator::sessions::sessions_status_report()?);
+            Ok(())
+        }
+        SessionsCommand::Clear => {
+            let removed = locator::sessions::clear_sessions()?;
+            println!("cleared sessions index (removed {removed} files)");
+            Ok(())
+        }
+    }
+}
+
+fn build_session_search_options(
+    args: &FindArgs,
+) -> Result<locator::sessions::SessionSearchOptions> {
+    let mut filters = SearchFilters::new();
+    if let Some(value) = &args.modified_after {
+        filters = filters.with_modified_after(value)?;
+    }
+    if let Some(value) = &args.modified_before {
+        filters = filters.with_modified_before(value)?;
+    }
+    let agent_raw = args.agent.as_deref().or(args.kind.as_deref());
+    let agent = match agent_raw {
+        Some(raw) => Some(locator::sessions::AgentKind::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!("unknown agent '{raw}', expected claude, codex, gemini, or antigravity")
+        })?),
+        None => None,
+    };
+    Ok(locator::sessions::SessionSearchOptions {
+        query: args.query.clone(),
+        agent,
+        modified_after: filters.modified_after,
+        modified_before: filters.modified_before,
+        sort: args.sort,
+        reverse: args.reverse,
+        limit: args.limit,
+    })
+}
+
+fn print_session_hits(hits: &[locator::sessions::SessionHit], output: OutputFormat) -> Result<()> {
+    match output {
+        OutputFormat::Tsv => {
+            for hit in hits {
+                let snippet = hit
+                    .matched_message
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!(
+                    "{}\t{}\t{}\t{:.3}\t{}\t{}",
+                    hit.agent.as_str(),
+                    hit.project_name,
+                    hit.resume_command,
+                    hit.score,
+                    hit.match_kind.as_str(),
+                    snippet
+                );
+            }
+        }
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(hits)?);
+        }
+        OutputFormat::Jsonl => {
+            for hit in hits {
+                println!("{}", serde_json::to_string(hit)?);
             }
         }
     }
