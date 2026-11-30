@@ -1,3 +1,14 @@
+# lctr v0.5.10
+
+Makes `lctr search` modeless so every shortcut and mode switch works immediately on launch without leaving the search box.
+
+## Modeless search & global shortcuts
+
+- Eliminated the `Focus::Search` vs `Focus::Results` trap: typing always edits the query while `↑` / `↓`, `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn`, and mouse wheel scroll move through results directly — no pressing `/` to resume typing.
+- `Tab` cycles search modes forward and `Shift+Tab` cycles backward right from boot before typing anything (one `Shift+Tab` from launch jumps straight into `sessions` mode).
+- Global shortcuts work from boot and mid-search: `Ctrl+F` (filter type or session agent), `Ctrl+S` / `Ctrl+X` (sort field / reverse direction), `Ctrl+O` (open file or session project dir), `Ctrl+R` (reveal in Finder), `Ctrl+Y` (copy path or session resume command), `Ctrl+T` (cycle theme), `Ctrl+W` (toggle live watch), `Ctrl+U` (clear query), `Home`/`Ctrl+A` and `End`/`Ctrl+E` (cursor jump), `Delete`, and `F1` or `?` on an empty query for help.
+- Updated the controls bar with inline shortcut hints (`[Tab] mode:…`, `[^s] sort:…`, `[^f] type:…`, `[^t] theme:…`), updated the empty-state card and footer hints, and simplified the help overlay.
+
 # lctr v0.5.9
 
 Adds a `sessions` search mode for searching your local coding agent session history by what you asked the agent, with instant text/fuzzy search and optional on-device semantic search via EmbeddingGemma 2.

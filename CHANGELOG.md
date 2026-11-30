@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.10
+
+- Made `lctr search` modeless: `↑`/`↓`, `Ctrl+P`/`Ctrl+N`, `PgUp`/`PgDn`, and scroll wheel navigate results without leaving the search box.
+- Bound `Tab` / `Shift+Tab` to cycle search modes forward and backward from boot (including `QueryMode::prev` / `prev_available`), and moved actions/controls to global `Ctrl` shortcuts (`Ctrl+F`, `Ctrl+S`, `Ctrl+X`, `Ctrl+O`, `Ctrl+R`, `Ctrl+Y`, `Ctrl+T`, `Ctrl+W`, `Ctrl+U`, `Ctrl+A`/`Ctrl+E`, plus `?` when query is empty).
+- Added inline shortcut hints to the controls bar, empty-state card, footer, and help overlay.
+
 ## 0.5.9
 
 - Added `sessions` search mode to `lctr search` (`--sessions` or `m` cycle) and `lctr find --mode sessions` for searching user messages across Claude Code, OpenAI Codex, Gemini CLI, and Antigravity sessions.
