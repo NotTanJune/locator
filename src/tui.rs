@@ -74,6 +74,7 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Focus {
     Search,
+    #[cfg_attr(not(test), allow(dead_code))]
     Results,
 }
 
@@ -720,7 +721,9 @@ fn run_loop(
     let mut status = if initial_mode == QueryMode::Sessions {
         String::from("Sessions mode: type to search user prompts (Enter copies resume cmd).")
     } else {
-        String::from("Type to search. Tab or Down to navigate results.")
+        String::from(
+            "Type to search. Tab/\u{21e7}Tab switches mode (\u{21e7}Tab \u{2192} sessions).",
+        )
     };
     let mut search_state = SearchState::default();
     if initial_mode == QueryMode::Sessions {
@@ -750,7 +753,7 @@ fn run_loop(
     let mut preview_target: Option<String> = None;
     let mut preview_pending_since = Instant::now();
     let mut show_help = false;
-    let mut focus = Focus::Search;
+    let focus = Focus::Search;
     // Env var overrides config; config is the persistent default.
     let icons_enabled = icons_env_override().unwrap_or(config.icons);
     let preview_enabled = config.preview;
@@ -1379,7 +1382,7 @@ fn run_loop(
                         match backend_label {
                             "indexed" => "Indexed results update while typing",
                             "hybrid" => {
-                                "Indexed results update while typing. Tab or Down for results"
+                                "Indexed results update while typing. Enter runs live backfill"
                             }
                             _ => "Press Enter to search live filenames",
                         }
@@ -1493,7 +1496,7 @@ fn run_loop(
             continue;
         }
         if let Event::Mouse(mouse) = event {
-            if APPLE_SILICON && focus == Focus::Results {
+            if APPLE_SILICON && !results.is_empty() {
                 let initial_delta = scroll_delta(mouse.kind);
                 if initial_delta != 0 {
                     let changed = drain_apple_scroll_burst(
@@ -1529,7 +1532,7 @@ fn run_loop(
                 matches!(key.code, KeyCode::Up | KeyCode::Down).then_some(key.code);
             if !APPLE_SILICON {
                 let is_vertical_navigation = navigation_code.is_some();
-                if focus != Focus::Results || !is_vertical_navigation {
+                if !is_vertical_navigation {
                     navigation_burst.reset();
                 } else if !navigation_burst.accepts(key.code, Instant::now()) {
                     if let Some(code) = navigation_code {
@@ -1547,334 +1550,301 @@ fn run_loop(
             }
             needs_draw = true;
             let selection_before = selected.selected();
-            match focus {
-                Focus::Search => match key.code {
-                    KeyCode::Backspace if input.backspace() => {
-                        search_state.mark_dirty();
-                        last_edit = Instant::now();
-                        if backend_label == "live" {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+            match (ctrl, key.code) {
+                // Mode switching: Tab forward, Shift+Tab (BackTab) backward — works from boot.
+                (false, KeyCode::Tab) | (false, KeyCode::BackTab) => {
+                    let prev_mode = mode;
+                    mode = if key.code == KeyCode::BackTab {
+                        mode.prev_available(semantic_available)
+                    } else {
+                        mode.next_available(semantic_available)
+                    };
+                    if prev_mode == QueryMode::Sessions && mode != QueryMode::Sessions {
+                        filters.agent = None;
+                        results_sessions = false;
+                        if !should_show_results(input.as_str()) {
                             clear_results(&mut results, &mut result_paths, &mut selected);
-                        }
-                        normalize_selection(&mut selected, results.len());
-                        status = edit_status(backend_label);
-                    }
-                    KeyCode::Char(ch) => {
-                        input.insert(ch);
-                        search_state.mark_dirty();
-                        last_edit = Instant::now();
-                        if backend_label == "live" {
-                            clear_results(&mut results, &mut result_paths, &mut selected);
-                        }
-                        normalize_selection(&mut selected, results.len());
-                        status = edit_status(backend_label);
-                    }
-                    KeyCode::Left => input.move_left(),
-                    KeyCode::Right => input.move_right(),
-                    KeyCode::Tab | KeyCode::Down if !results.is_empty() => {
-                        focus = Focus::Results;
-                        normalize_selection(&mut selected, results.len());
-                    }
-                    KeyCode::Up => move_selection(&mut selected, results.len(), -1),
-                    KeyCode::PageDown => move_selection(&mut selected, results.len(), 10),
-                    KeyCode::PageUp => move_selection(&mut selected, results.len(), -10),
-                    KeyCode::F(1) => {
-                        show_help = true;
-                    }
-                    KeyCode::Enter => {
-                        let query = input.as_str();
-                        let live_backfill = mode != QueryMode::Sessions
-                            && backend_label != "indexed"
-                            && !search_state.live_complete_for(query);
-                        if let Some(path) = selected_path(&selected, &results) {
-                            if results_sessions {
-                                let cmd = {
-                                    let shared = search_worker.session_details();
-                                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                                    guard.get(path).map(|hit| hit.resume_command.clone())
-                                };
-                                match cmd {
-                                    Some(resume) => match copy_text(&resume) {
-                                        Ok(()) => {
-                                            status = format!("copied resume command: {resume}");
-                                        }
-                                        Err(error) => {
-                                            status = format!("copy failed: {error:#}");
-                                        }
-                                    },
-                                    None => {
-                                        status = "session metadata unavailable".to_string();
-                                    }
-                                }
-                            } else {
-                                match open_file(Path::new(path)) {
-                                    Ok(()) => {
-                                        record_access_if_indexed(&watch_target, path);
-                                        status = format!("opened {path}");
-                                    }
-                                    Err(error) => {
-                                        status = format!("open failed: {error:#}");
-                                    }
-                                }
-                            }
-                        } else if live_backfill && should_show_results(query) {
-                            let options = tui_search_options(query, mode)
-                                .with_sort(sort)
-                                .with_reverse(reverse)
-                                .with_filters(filters.clone());
-                            let request_id = search_worker.submit(SearchRequest {
-                                options: options.clone(),
-                            })?;
-                            search_state.mark_submitted_with_id(options, live_backfill, request_id);
-                            loading_query = Some(query.to_string());
-                            if backend_label == "live" || live_backfill {
-                                clear_results(&mut results, &mut result_paths, &mut selected);
-                            }
-                            normalize_selection(&mut selected, results.len());
-                            status = if live_backfill {
-                                format!("searching live filenames for {query}")
-                            } else {
-                                format!("searching {backend_label} filenames for {query}")
-                            };
-                        } else {
-                            status = "Type to search, then select a result".to_string();
+                            preview_target = None;
+                            preview_requested = None;
+                            preview_state = None;
                         }
                     }
-                    _ => {}
-                },
-                Focus::Results => match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        move_selection(&mut selected, results.len(), 1);
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    status = format!("mode: {}", mode.label());
+                    if mode == QueryMode::Semantic && !semantic_loaded {
+                        status = "mode: semantic (loads the model on the first search)".to_string();
+                    } else if mode == QueryMode::Sessions {
+                        status =
+                            "mode: sessions (searching user messages; Enter copies resume cmd)"
+                                .to_string();
                     }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        move_selection(&mut selected, results.len(), -1);
+                }
+                // Result navigation — always active without leaving the search box.
+                (false, KeyCode::Down) | (true, KeyCode::Char('n' | 'N')) => {
+                    move_selection(&mut selected, results.len(), 1);
+                }
+                (false, KeyCode::Up) | (true, KeyCode::Char('p' | 'P')) => {
+                    move_selection(&mut selected, results.len(), -1);
+                }
+                (false, KeyCode::PageDown) => move_selection(&mut selected, results.len(), 10),
+                (false, KeyCode::PageUp) => move_selection(&mut selected, results.len(), -10),
+                // Search cursor movement & editing.
+                (false, KeyCode::Left) => input.move_left(),
+                (false, KeyCode::Right) => input.move_right(),
+                (false, KeyCode::Home) | (true, KeyCode::Char('a' | 'A')) => input.move_start(),
+                (false, KeyCode::End) | (true, KeyCode::Char('e' | 'E')) => input.move_end(),
+                (false, KeyCode::Backspace) if input.backspace() => {
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    if backend_label == "live" && mode != QueryMode::Sessions {
+                        clear_results(&mut results, &mut result_paths, &mut selected);
                     }
-                    KeyCode::Char('g') if !results.is_empty() => {
-                        selected.select(Some(0));
+                    normalize_selection(&mut selected, results.len());
+                    status = edit_status(backend_label);
+                }
+                (false, KeyCode::Delete) if input.delete() => {
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    if backend_label == "live" && mode != QueryMode::Sessions {
+                        clear_results(&mut results, &mut result_paths, &mut selected);
                     }
-                    KeyCode::Char('G') if !results.is_empty() => {
-                        selected.select(Some(results.len() - 1));
+                    normalize_selection(&mut selected, results.len());
+                    status = edit_status(backend_label);
+                }
+                (true, KeyCode::Char('u' | 'U')) if input.clear() => {
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    if mode != QueryMode::Sessions {
+                        clear_results(&mut results, &mut result_paths, &mut selected);
+                        preview_target = None;
+                        preview_requested = None;
+                        preview_state = None;
                     }
-                    KeyCode::PageDown => move_selection(&mut selected, results.len(), 10),
-                    KeyCode::PageUp => move_selection(&mut selected, results.len(), -10),
-                    KeyCode::Enter => {
-                        if let Some(path) = selected_path(&selected, &results) {
-                            if results_sessions {
-                                let cmd = {
-                                    let shared = search_worker.session_details();
-                                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                                    guard.get(path).map(|hit| hit.resume_command.clone())
-                                };
-                                match cmd {
-                                    Some(resume) => match copy_text(&resume) {
-                                        Ok(()) => {
-                                            status = format!("copied resume command: {resume}");
-                                        }
-                                        Err(error) => {
-                                            status = format!("copy failed: {error:#}");
-                                        }
-                                    },
-                                    None => {
-                                        status = "session metadata unavailable".to_string();
-                                    }
-                                }
-                            } else {
-                                match open_file(Path::new(path)) {
-                                    Ok(()) => {
-                                        record_access_if_indexed(&watch_target, path);
-                                        status = format!("opened {path}");
-                                    }
-                                    Err(error) => {
-                                        status = format!("open failed: {error:#}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    KeyCode::Char('o') => {
-                        if let Some(path) = selected_path(&selected, &results) {
-                            let target = if results_sessions {
+                    normalize_selection(&mut selected, results.len());
+                    status = "cleared query".to_string();
+                }
+                // Primary action (Enter): open selected file, copy resume command in sessions
+                // mode, or kick off a live backfill search when in live mode.
+                (false, KeyCode::Enter) => {
+                    let query = input.as_str();
+                    let live_backfill = mode != QueryMode::Sessions
+                        && backend_label != "indexed"
+                        && !search_state.live_complete_for(query);
+                    if let Some(path) = selected_path(&selected, &results) {
+                        if results_sessions {
+                            let cmd = {
                                 let shared = search_worker.session_details();
                                 let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                                guard
-                                    .get(path)
-                                    .map(SessionHit::open_target)
-                                    .unwrap_or_else(|| PathBuf::from(path))
-                            } else {
-                                PathBuf::from(path)
+                                guard.get(path).map(|hit| hit.resume_command.clone())
                             };
-                            match open_file(&target) {
-                                Ok(()) => {
-                                    if !results_sessions {
-                                        record_access_if_indexed(&watch_target, path);
+                            match cmd {
+                                Some(resume) => match copy_text(&resume) {
+                                    Ok(()) => {
+                                        status = format!("copied resume command: {resume}");
                                     }
-                                    status = format!("opened {}", target.display());
+                                    Err(error) => {
+                                        status = format!("copy failed: {error:#}");
+                                    }
+                                },
+                                None => {
+                                    status = "session metadata unavailable".to_string();
+                                }
+                            }
+                        } else {
+                            match open_file(Path::new(path)) {
+                                Ok(()) => {
+                                    record_access_if_indexed(&watch_target, path);
+                                    status = format!("opened {path}");
                                 }
                                 Err(error) => {
                                     status = format!("open failed: {error:#}");
                                 }
                             }
                         }
+                    } else if live_backfill && should_show_results(query) {
+                        let options = tui_search_options(query, mode)
+                            .with_sort(sort)
+                            .with_reverse(reverse)
+                            .with_filters(filters.clone());
+                        let request_id = search_worker.submit(SearchRequest {
+                            options: options.clone(),
+                        })?;
+                        search_state.mark_submitted_with_id(options, live_backfill, request_id);
+                        loading_query = Some(query.to_string());
+                        if backend_label == "live" || live_backfill {
+                            clear_results(&mut results, &mut result_paths, &mut selected);
+                        }
+                        normalize_selection(&mut selected, results.len());
+                        status = if live_backfill {
+                            format!("searching live filenames for {query}")
+                        } else {
+                            format!("searching {backend_label} filenames for {query}")
+                        };
+                    } else {
+                        status = "Type to search, then select a result".to_string();
                     }
-                    KeyCode::Char('r') => {
-                        if let Some(path) = selected_path(&selected, &results) {
-                            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
-                            {
-                                match finder_reveal.request_reveal(Path::new(path)) {
-                                    Ok(()) => status = format!("revealing {path}"),
-                                    Err(error) => status = format!("reveal failed: {error:#}"),
-                                }
-                            }
-                            #[cfg(not(all(
-                                target_os = "macos",
-                                target_arch = "aarch64",
-                                not(test)
-                            )))]
-                            match finder_reveal.reveal(Path::new(path)) {
-                                Ok(()) => {
+                }
+                // Global Ctrl actions — available from boot and while typing.
+                (true, KeyCode::Char('o' | 'O')) => {
+                    if let Some(path) = selected_path(&selected, &results) {
+                        let target = if results_sessions {
+                            let shared = search_worker.session_details();
+                            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            guard
+                                .get(path)
+                                .map(SessionHit::open_target)
+                                .unwrap_or_else(|| PathBuf::from(path))
+                        } else {
+                            PathBuf::from(path)
+                        };
+                        match open_file(&target) {
+                            Ok(()) => {
+                                if !results_sessions {
                                     record_access_if_indexed(&watch_target, path);
-                                    status = format!("revealed {path}");
+                                }
+                                status = format!("opened {}", target.display());
+                            }
+                            Err(error) => {
+                                status = format!("open failed: {error:#}");
+                            }
+                        }
+                    }
+                }
+                (true, KeyCode::Char('r' | 'R')) => {
+                    if let Some(path) = selected_path(&selected, &results) {
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
+                        {
+                            match finder_reveal.request_reveal(Path::new(path)) {
+                                Ok(()) => status = format!("revealing {path}"),
+                                Err(error) => status = format!("reveal failed: {error:#}"),
+                            }
+                        }
+                        #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(test))))]
+                        match finder_reveal.reveal(Path::new(path)) {
+                            Ok(()) => {
+                                if !results_sessions {
+                                    record_access_if_indexed(&watch_target, path);
+                                }
+                                status = format!("revealed {path}");
+                            }
+                            Err(error) => {
+                                status = format!("reveal failed: {error:#}");
+                            }
+                        }
+                    }
+                }
+                (true, KeyCode::Char('y' | 'Y')) => {
+                    if let Some(path) = selected_path(&selected, &results) {
+                        if results_sessions {
+                            let cmd = {
+                                let shared = search_worker.session_details();
+                                let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                guard
+                                    .get(path)
+                                    .map(|hit| hit.resume_command.clone())
+                                    .unwrap_or_else(|| path.to_string())
+                            };
+                            match copy_text(&cmd) {
+                                Ok(()) => {
+                                    status = format!("copied resume command: {cmd}");
                                 }
                                 Err(error) => {
-                                    status = format!("reveal failed: {error:#}");
-                                }
-                            }
-                        }
-                    }
-                    KeyCode::Char('y') => {
-                        if let Some(path) = selected_path(&selected, &results) {
-                            if results_sessions {
-                                let cmd = {
-                                    let shared = search_worker.session_details();
-                                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                                    guard
-                                        .get(path)
-                                        .map(|hit| hit.resume_command.clone())
-                                        .unwrap_or_else(|| path.to_string())
-                                };
-                                match copy_text(&cmd) {
-                                    Ok(()) => {
-                                        status = format!("copied resume command: {cmd}");
-                                    }
-                                    Err(error) => {
-                                        status = format!("copy failed: {error:#}");
-                                    }
-                                }
-                            } else {
-                                match copy_path(Path::new(path)) {
-                                    Ok(()) => {
-                                        record_access_if_indexed(&watch_target, path);
-                                        status = format!("copied {path}");
-                                    }
-                                    Err(error) => {
-                                        status = format!("copy failed: {error:#}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    KeyCode::Char('m') => {
-                        let prev_mode = mode;
-                        mode = mode.next_available(semantic_available);
-                        if prev_mode == QueryMode::Sessions && mode != QueryMode::Sessions {
-                            filters.agent = None;
-                            results_sessions = false;
-                            if !should_show_results(input.as_str()) {
-                                clear_results(&mut results, &mut result_paths, &mut selected);
-                                preview_target = None;
-                                preview_requested = None;
-                                preview_state = None;
-                            }
-                        }
-                        search_state.mark_dirty();
-                        last_edit = Instant::now();
-                        status = format!("mode: {}", mode.label());
-                        if mode == QueryMode::Semantic && !semantic_loaded {
-                            status =
-                                "mode: semantic (loads the model on the first search)".to_string();
-                        } else if mode == QueryMode::Sessions {
-                            status =
-                                "mode: sessions (searching user messages; Enter copies resume cmd)"
-                                    .to_string();
-                        }
-                    }
-                    KeyCode::Char('f') => {
-                        if mode == QueryMode::Sessions {
-                            filters = cycle_agent_filter(filters);
-                            search_state.mark_dirty();
-                            last_edit = Instant::now();
-                            status = format!(
-                                "agent filter: {}",
-                                filters.agent.as_deref().unwrap_or("all")
-                            );
-                        } else {
-                            filters = cycle_kind_filter(filters);
-                            search_state.mark_dirty();
-                            last_edit = Instant::now();
-                            status = "type filter changed".to_string();
-                        }
-                    }
-                    KeyCode::Char('s') => {
-                        sort = sort.next();
-                        search_state.mark_dirty();
-                        last_edit = Instant::now();
-                        status = format!("sort: {}", sort.label());
-                    }
-                    KeyCode::Char('S') => {
-                        reverse = toggle_sort_order(reverse);
-                        search_state.mark_dirty();
-                        last_edit = Instant::now();
-                        status = format!("sort order: {}", sort_label(sort, reverse));
-                    }
-                    KeyCode::Char('t') => {
-                        theme = theme.cycle();
-                        if let Err(error) = theme.persist() {
-                            status = error.to_string();
-                        } else {
-                            status = format!("theme: {}", theme.name.label());
-                        }
-                    }
-                    KeyCode::Char('w') => {
-                        if live_index.is_some() {
-                            live_index = None;
-                            watch_enabled = false;
-                            status = "live watch off".to_string();
-                        } else if let Some((root, db_path)) = watch_target.as_ref() {
-                            match LiveIndex::spawn_background(root.clone(), db_path.clone()).ok() {
-                                Some(live) => {
-                                    live_generation = live.generation();
-                                    live_index = Some(live);
-                                    watch_enabled = true;
-                                    status =
-                                        "live watch on: index updates as files change".to_string();
-                                }
-                                None => {
-                                    status = "live watch unavailable for this index".to_string();
+                                    status = format!("copy failed: {error:#}");
                                 }
                             }
                         } else {
-                            status = "live watch not available in live search mode".to_string();
-                        }
-                    }
-                    KeyCode::Char('?') | KeyCode::F(1) => {
-                        show_help = true;
-                    }
-                    KeyCode::Char('/') | KeyCode::Tab => {
-                        focus = Focus::Search;
-                    }
-                    KeyCode::Backspace => {
-                        focus = Focus::Search;
-                        if input.backspace() {
-                            search_state.mark_dirty();
-                            last_edit = Instant::now();
-                            if backend_label == "live" {
-                                clear_results(&mut results, &mut result_paths, &mut selected);
+                            match copy_path(Path::new(path)) {
+                                Ok(()) => {
+                                    record_access_if_indexed(&watch_target, path);
+                                    status = format!("copied {path}");
+                                }
+                                Err(error) => {
+                                    status = format!("copy failed: {error:#}");
+                                }
                             }
-                            normalize_selection(&mut selected, results.len());
-                            status = edit_status(backend_label);
                         }
                     }
-                    _ => {}
-                },
+                }
+                (true, KeyCode::Char('f' | 'F')) => {
+                    if mode == QueryMode::Sessions {
+                        filters = cycle_agent_filter(filters);
+                        search_state.mark_dirty();
+                        last_edit = Instant::now();
+                        status = format!(
+                            "agent filter: {}",
+                            filters.agent.as_deref().unwrap_or("all")
+                        );
+                    } else {
+                        filters = cycle_kind_filter(filters);
+                        search_state.mark_dirty();
+                        last_edit = Instant::now();
+                        status = format!("type filter: {}", filter_label(&filters));
+                    }
+                }
+                (true, KeyCode::Char('s' | 'S')) => {
+                    sort = sort.next();
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    status = format!("sort: {}", sort.label());
+                }
+                (true, KeyCode::Char('x' | 'X')) => {
+                    reverse = toggle_sort_order(reverse);
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    status = format!("sort order: {}", sort_label(sort, reverse));
+                }
+                (true, KeyCode::Char('t' | 'T')) => {
+                    theme = theme.cycle();
+                    if let Err(error) = theme.persist() {
+                        status = error.to_string();
+                    } else {
+                        status = format!("theme: {}", theme.name.label());
+                    }
+                }
+                (true, KeyCode::Char('w' | 'W')) => {
+                    if live_index.is_some() {
+                        live_index = None;
+                        watch_enabled = false;
+                        status = "live watch off".to_string();
+                    } else if let Some((root, db_path)) = watch_target.as_ref() {
+                        match LiveIndex::spawn_background(root.clone(), db_path.clone()).ok() {
+                            Some(live) => {
+                                live_generation = live.generation();
+                                live_index = Some(live);
+                                watch_enabled = true;
+                                status = "live watch on: index updates as files change".to_string();
+                            }
+                            None => {
+                                status = "live watch unavailable for this index".to_string();
+                            }
+                        }
+                    } else {
+                        status = "live watch not available in live search mode".to_string();
+                    }
+                }
+                // Help overlay: F1 anywhere, or `?` when the search bar is empty.
+                (false, KeyCode::F(1)) => {
+                    show_help = true;
+                }
+                (false, KeyCode::Char('?')) if !alt && input.as_str().is_empty() => {
+                    show_help = true;
+                }
+                // Plain typing into the search box.
+                (false, KeyCode::Char(ch)) if !alt => {
+                    input.insert(ch);
+                    search_state.mark_dirty();
+                    last_edit = Instant::now();
+                    if backend_label == "live" && mode != QueryMode::Sessions {
+                        clear_results(&mut results, &mut result_paths, &mut selected);
+                    }
+                    normalize_selection(&mut selected, results.len());
+                    status = edit_status(backend_label);
+                }
+                _ => {}
             }
             // A row picked by hand while a re-search streams in becomes the row to keep.
             if selected.selected() != selection_before {
@@ -2922,6 +2892,34 @@ impl SearchInput {
         true
     }
 
+    fn delete(&mut self) -> bool {
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        if let Some(ch) = self.text[self.cursor..].chars().next() {
+            self.text.drain(self.cursor..self.cursor + ch.len_utf8());
+            return true;
+        }
+        false
+    }
+
+    fn clear(&mut self) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        self.text.clear();
+        self.cursor = 0;
+        true
+    }
+
+    fn move_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
     fn move_left(&mut self) {
         if let Some(previous) = self.previous_cursor_boundary() {
             self.cursor = previous;
@@ -3299,29 +3297,37 @@ fn render_help_overlay(frame: &mut Frame, theme: &Theme) {
     };
 
     let lines = vec![
-        heading("Search focus (default)"),
-        entry("type", "filter results"),
-        entry("Tab / \u{2193}", "move focus to results list"),
-        entry("Enter", "open selected file"),
-        entry("Esc / Ctrl+C", "quit from anywhere"),
-        entry("F1 / ?", "this help"),
-        Line::from(""),
-        heading("Results focus (Tab or \u{2193} to enter)"),
-        entry("j / k", "move selection"),
-        entry("o / Enter", "open file"),
-        entry("r", "reveal in Finder"),
-        entry("y", "copy path"),
-        entry("m", "cycle match mode (incl. sessions)"),
-        entry("m (embedded)", "semantic mode, once lctr scan --em has run"),
+        heading("Search & Navigation (always active)"),
+        entry("type", "filter results (Ctrl+U clears query)"),
         entry(
-            "m (sessions)",
-            "search coding agent prompts (Enter copies resume, o opens dir)",
+            "\u{2191} / \u{2193}",
+            "move selection (also Ctrl+P / Ctrl+N, PgUp / PgDn)",
         ),
-        entry("f", "cycle type filter (or agent in sessions mode)"),
-        entry("s / S", "sort field / direction"),
-        entry("t", "cycle theme"),
-        entry("w", "toggle live watch"),
-        entry("/ Tab", "return to search"),
+        entry(
+            "\u{2190} / \u{2192}",
+            "move cursor (Home / Ctrl+A, End / Ctrl+E)",
+        ),
+        entry(
+            "Enter",
+            "open selected file (or copy resume cmd in sessions)",
+        ),
+        entry("Esc / Ctrl+C", "quit from anywhere"),
+        entry("F1 / ?", "this help (? when query is empty)"),
+        Line::from(""),
+        heading("Modes & Controls (work from boot)"),
+        entry(
+            "Tab / \u{21e7}Tab",
+            "cycle match mode forward / backward (\u{21e7}Tab \u{2192} sessions)",
+        ),
+        entry("  semantic", "available once lctr scan --em has run"),
+        entry("  sessions", "search coding agent user prompts"),
+        entry("Ctrl+F", "cycle type filter (or agent in sessions mode)"),
+        entry("Ctrl+S / ^X", "cycle sort field / reverse sort direction"),
+        entry("Ctrl+O", "open file (or project dir in sessions mode)"),
+        entry("Ctrl+R", "reveal file (or transcript) in Finder"),
+        entry("Ctrl+Y", "copy path (or resume cmd in sessions mode)"),
+        entry("Ctrl+T", "cycle theme"),
+        entry("Ctrl+W", "toggle live watch"),
         Line::from(""),
         Line::from(Span::styled(
             "  Esc / Ctrl+C quit; other keys close help",
@@ -3656,26 +3662,28 @@ fn search_bar_line(args: &TopPanelArgs<'_>) -> Line<'static> {
     }
 }
 
-/// One compact status line of the live mode/sort/filter/theme state, plus a
-/// pointer to the `?` overlay for the full key reference.
+/// One compact status line of the live mode/sort/filter/theme state with inline
+/// shortcut key hints so every control is discoverable from boot.
 fn top_controls_line(args: &TopPanelArgs<'_>) -> Line<'static> {
-    let field = |label: &str, value: String| -> Vec<Span<'static>> {
+    let field = |key: &str, label: &str, value: String| -> Vec<Span<'static>> {
         vec![
+            Span::styled(format!("[{key}] "), Style::default().fg(args.theme.ok)),
             Span::styled(format!("{label}:"), Style::default().fg(args.theme.muted)),
             Span::styled(value, Style::default().fg(args.theme.accent)),
             Span::raw("  "),
         ]
     };
     let mut spans = Vec::new();
-    spans.extend(field("mode", args.mode.label().to_string()));
-    spans.extend(field("sort", sort_label(args.sort, args.reverse)));
+    spans.extend(field("Tab", "mode", args.mode.label().to_string()));
+    spans.extend(field("^s", "sort", sort_label(args.sort, args.reverse)));
     if args.mode == QueryMode::Sessions {
         spans.extend(field(
+            "^f",
             "agent",
             args.filters.agent.as_deref().unwrap_or("all").to_string(),
         ));
     } else {
-        spans.extend(field("type", filter_label(args.filters)));
+        spans.extend(field("^f", "type", filter_label(args.filters)));
         spans.push(Span::styled(
             format!(
                 "ext:{} size:{} date:{}",
@@ -3687,7 +3695,7 @@ fn top_controls_line(args: &TopPanelArgs<'_>) -> Line<'static> {
         ));
         spans.push(Span::raw("  "));
     }
-    spans.extend(field("theme", args.theme.name.label().to_string()));
+    spans.extend(field("^t", "theme", args.theme.name.label().to_string()));
     Line::from(spans)
 }
 
@@ -3967,24 +3975,15 @@ fn edit_status(backend_label: &str) -> String {
     }
 }
 
-/// Persistent footer hint shown under results. Content depends on current focus.
-pub(crate) fn footer_hint(focus: Focus) -> &'static str {
-    match focus {
-        Focus::Search => "type to filter \u{00b7} \u{2193}/\u{21e5} results \u{00b7} \u{23ce} open \u{00b7} esc quit",
-        Focus::Results => "j/k move \u{00b7} o open \u{00b7} r reveal \u{00b7} y copy \u{00b7} m/f/s mode/filter/sort \u{00b7} / search \u{00b7} esc quit",
-    }
+/// Persistent footer hint shown under results (modeless: typing and shortcuts
+/// work at the same time).
+pub(crate) fn footer_hint(_focus: Focus) -> &'static str {
+    "\u{2191}/\u{2193} move \u{00b7} \u{23ce} open \u{00b7} Tab/\u{21e7}Tab mode \u{00b7} ^f filter \u{00b7} ^s/^x sort \u{00b7} ^r reveal \u{00b7} ^y copy \u{00b7} ?/F1 help \u{00b7} esc quit"
 }
 
 fn footer_hint_for_mode(focus: Focus, sessions: bool) -> &'static str {
     if sessions {
-        match focus {
-            Focus::Search => {
-                "type to search prompts \u{00b7} \u{2193}/\u{21e5} sessions \u{00b7} \u{23ce} copy resume \u{00b7} esc quit"
-            }
-            Focus::Results => {
-                "j/k move \u{00b7} \u{23ce}/y copy resume \u{00b7} o open dir \u{00b7} r reveal log \u{00b7} m mode \u{00b7} f agent \u{00b7} / search"
-            }
-        }
+        "\u{2191}/\u{2193} move \u{00b7} \u{23ce}/^y copy resume \u{00b7} ^o open dir \u{00b7} ^r reveal log \u{00b7} Tab/\u{21e7}Tab mode \u{00b7} ^f agent \u{00b7} ?/F1 help"
     } else {
         footer_hint(focus)
     }
@@ -4018,7 +4017,8 @@ pub(crate) fn empty_state_lines(root_label: &str) -> Vec<String> {
         "Start typing to search".to_string(),
         root_label.to_string(),
         String::new(),
-        "\u{21e5}/\u{2193}  results      ?  help      esc  quit".to_string(),
+        "Tab / \u{21e7}Tab  switch mode (\u{21e7}Tab \u{2192} sessions)".to_string(),
+        "^f  filter    ^s  sort    ^t  theme    ? / F1  help    esc  quit".to_string(),
     ]
 }
 
@@ -5611,15 +5611,15 @@ mod tests {
     }
 
     #[test]
-    fn footer_hint_search_and_results_keys() {
-        let search_hint = footer_hint(Focus::Search);
-        assert!(search_hint.contains("filter"));
-        assert!(search_hint.contains("results"));
-
-        let results_hint = footer_hint(Focus::Results);
-        assert!(results_hint.contains("move"));
-        assert!(results_hint.contains("open"));
-        assert!(results_hint.contains("search"));
+    fn footer_hint_shows_modeless_shortcuts() {
+        let hint = footer_hint(Focus::Search);
+        assert!(hint.contains("move"), "{hint}");
+        assert!(hint.contains("open"), "{hint}");
+        assert!(hint.contains("Tab"), "{hint}");
+        assert!(hint.contains("filter"), "{hint}");
+        assert!(hint.contains("sort"), "{hint}");
+        assert!(hint.contains("help"), "{hint}");
+        assert_eq!(hint, footer_hint(Focus::Results));
     }
 
     #[test]
@@ -5629,11 +5629,31 @@ mod tests {
     }
 
     #[test]
-    fn empty_state_includes_root_and_help() {
+    fn empty_state_includes_root_mode_and_help() {
         let lines = empty_state_lines("/tmp");
         let all = lines.join("\n");
-        assert!(all.contains("/tmp"));
-        assert!(all.contains("results"));
+        assert!(all.contains("/tmp"), "{all}");
+        assert!(all.contains("Tab"), "{all}");
+        assert!(all.contains("sessions"), "{all}");
+        assert!(all.contains("help"), "{all}");
+    }
+
+    #[test]
+    fn search_input_supports_delete_home_end_and_clear() {
+        let mut input = SearchInput::default();
+        for ch in "hello".chars() {
+            input.insert(ch);
+        }
+        input.move_start();
+        assert_eq!(input.cursor_column(), 0);
+        assert!(input.delete());
+        assert_eq!(input.as_str(), "ello");
+        input.move_end();
+        assert_eq!(input.cursor_column(), 4);
+        assert!(!input.delete());
+        assert!(input.clear());
+        assert_eq!(input.as_str(), "");
+        assert!(!input.clear());
     }
 
     #[test]

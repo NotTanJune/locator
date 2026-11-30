@@ -49,6 +49,20 @@ impl QueryMode {
         }
     }
 
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Contains => Self::Sessions,
+            Self::Exact => Self::Contains,
+            Self::Prefix => Self::Exact,
+            Self::Suffix => Self::Prefix,
+            Self::Fuzzy => Self::Suffix,
+            Self::Regex => Self::Fuzzy,
+            Self::Glob => Self::Regex,
+            Self::Semantic => Self::Glob,
+            Self::Sessions => Self::Semantic,
+        }
+    }
+
     /// Next mode in the cycle, skipping `Semantic` when no embeddings exist.
     pub fn next_available(self, semantic_available: bool) -> Self {
         let mut candidate = self.next();
@@ -58,6 +72,20 @@ impl QueryMode {
                     break;
                 }
                 candidate = candidate.next();
+            }
+        }
+        candidate
+    }
+
+    /// Previous mode in the cycle, skipping `Semantic` when no embeddings exist.
+    pub fn prev_available(self, semantic_available: bool) -> Self {
+        let mut candidate = self.prev();
+        if !semantic_available {
+            for _ in 0..8 {
+                if candidate != Self::Semantic {
+                    break;
+                }
+                candidate = candidate.prev();
             }
         }
         candidate

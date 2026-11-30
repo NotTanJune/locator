@@ -102,10 +102,9 @@ def session(binary, root, env, focus, key):
             read_until(b"complete")
         search_ms = (time.monotonic() - started) * 1000
         if focus in ("results", "semantic", "semantic_error"):
-            os.write(master, b"\t")
-            read_until(b"j/k move")
+            os.write(master, b"\x1b[B")  # Down arrow moves selection without leaving search.
             if focus.startswith("semantic"):
-                os.write(master, b"mmmmmmm")
+                os.write(master, b"\t" * 7)
                 read_until(b"mode:semantic")
                 if focus == "semantic_error":
                     read_until(b"embedding model not found")

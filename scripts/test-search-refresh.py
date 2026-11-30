@@ -42,7 +42,7 @@ def chrome(screen):
     title = title.split("preview")[0].strip(" ╭╮─")
     status = next((line for line in lines if line.startswith("root ")), "")
     status = status.split(" results", 1)[1] if " results" in status else status
-    detail_rows = [index for index, line in enumerate(lines) if "j/k move" in line]
+    detail_rows = [index for index, line in enumerate(lines) if "\u2191/\u2193 move" in line]
     return {
         "title": "searching" if "searching" in title else "results",
         # The row count may change when the refresh finds new files.
@@ -94,20 +94,14 @@ def session(binary, root, env, mode):
             query = ".txt"
         os.write(master, query.encode())
         read_until(b"complete")
-        os.write(master, b"\t")
-        read_until(b"j/k move")
         for _ in range(MODES.index(mode)):
-            os.write(master, b"m")
+            os.write(master, b"\t")
         read_until(f"mode:{mode}".encode())
         if mode == "glob":
-            # A glob needs a wildcard to match these names. Add it from the search box.
-            os.write(master, b"/")
-            read_until(b"type to filter")
+            # A glob needs a wildcard to match these names. Add it directly in the search box.
             os.write(master, b"*")
             read_until(b"report*")
             time.sleep(0.5)
-            os.write(master, b"\t")
-            read_until(b"j/k move")
         read_until(b"complete")
         if mode == "semantic":
             read_until(b"similarity")

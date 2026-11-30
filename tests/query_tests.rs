@@ -164,6 +164,17 @@ fn next_available_skips_semantic_when_unavailable() {
         QueryMode::Sessions.next_available(true),
         QueryMode::Contains
     );
+
+    assert_eq!(
+        QueryMode::Contains.prev_available(false),
+        QueryMode::Sessions
+    );
+    assert_eq!(QueryMode::Sessions.prev_available(false), QueryMode::Glob);
+    assert_eq!(
+        QueryMode::Sessions.prev_available(true),
+        QueryMode::Semantic
+    );
+    assert_eq!(QueryMode::Semantic.prev_available(true), QueryMode::Glob);
 }
 
 #[test]
