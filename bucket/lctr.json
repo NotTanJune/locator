@@ -1,5 +1,5 @@
 {
-    "version": "0.5.2",
+    "version": "0.5.9",
     "description": "Fast local file metadata search from the terminal.",
     "homepage": "https://github.com/NotTanJune/locator",
     "license": "GPL-3.0-only",
@@ -11,8 +11,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/NotTanJune/locator/releases/download/v0.5.2/lctr-x86_64-pc-windows-msvc.zip",
-            "hash": "59ecc0aad6b2f954aafe1c99a9d27482453fe3808d522ac5f93ad4827d967ff8"
+            "url": "https://github.com/NotTanJune/locator/releases/download/v0.5.9/lctr-x86_64-pc-windows-msvc.zip",
+            "hash": "c16413d3adc77feb3db3bc5f68b4c91b118eb07cae222cf9623b74f77be0148c"
         }
     },
     "bin": "lctr.exe",

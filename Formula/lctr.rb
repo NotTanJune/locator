@@ -1,8 +1,8 @@
 class Lctr < Formula
   desc "Fast local file metadata search"
   homepage "https://github.com/NotTanJune/locator"
-  url "https://github.com/NotTanJune/locator/releases/download/v0.5.2/lctr-aarch64-apple-darwin.tar.gz"
-  sha256 "8cd5c2ae955b6f43f3dd370c4426bb9bf5d2ae897da8a6cbea858114a79cc70b"
+  url "https://github.com/NotTanJune/locator/releases/download/v0.5.9/lctr-aarch64-apple-darwin.tar.gz"
+  sha256 "9227d97c27fd916246b3aca82342129ae3b8a5859d7b09cc7d0e45d11e581d32"
   license "GPL-3.0-only"
 
   head do
@@ -46,6 +46,6 @@ class Lctr < Formula
   end
 
   test do
-    assert_match "lctr 0.5.2", shell_output("#{bin}/lctr --version")
+    assert_match "lctr 0.5.9", shell_output("#{bin}/lctr --version")
   end
 end
